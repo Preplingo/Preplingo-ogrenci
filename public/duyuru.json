@@ -1,0 +1,7 @@
+{
+  "id": "2026-12-mikrofon-uyarisi-1",
+  "active": true,
+  "title": "Önemli Güncelleme: Mikrofon ve Ses Ayarı",
+  "message": "Sesli arama (mikrofon) çalışmıyorsa veya çevrimdışıyken İngilizceyi algılamayıp Türkçeye dönüyorsa şu üç adımı kontrol edin:\n\n• Arama çubuğundaki İNG / TUR düğmesinde doğru dilin seçili olduğundan ve mikrofon izninin açık olduğundan emin olun.\n• İnternet olmadan da İngilizce arayabilmek için telefon ayarlarından (Ses / Konuşma / Çevrimdışı konuşma tanıma) İngilizce (ABD) paketini indirin; ardından uygulamayı kapatıp yeniden açın.\n• Hoparlör sessiz kalırsa yalnızca tarayıcı önbelleğini (cache) temizleyin. Verileri veya depolamayı temizlemeyin, yoksa Defterim kayıtlarınız silinebilir.\n\nAyrıntılı adımlar için üstteki i simgesine dokunup SSS bölümüne bakabilirsiniz.",
+  "buttonText": "Tamam, Anladım"
+}

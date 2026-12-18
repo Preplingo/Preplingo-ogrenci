@@ -1,0 +1,18 @@
+[
+  { "w": "banana", "p": "İsim", "t": "muz" },
+  { "w": "umbrella", "p": "İsim", "t": "şemsiye" },
+  { "w": "window", "p": "İsim", "t": "pencere" },
+  { "w": "kitchen", "p": "İsim", "t": "mutfak" },
+  { "w": "plum", "p": "İsim", "t": "erik" },
+  { "w": "strawberry", "p": "İsim", "t": "çilek" },
+  { "w": "watermelon", "p": "İsim", "t": "karpuz" },
+  { "w": "pineapple", "p": "İsim", "t": "ananas" },
+  { "w": "cucumber", "p": "İsim", "t": "salatalık" },
+  { "w": "avocado", "p": "İsim", "t": "avokado" },
+  { "w": "giraffe", "p": "İsim", "t": "zürafa" },
+  { "w": "penguin", "p": "İsim", "t": "penguen" },
+  { "w": "octopus", "p": "İsim", "t": "ahtapot" },
+  { "w": "snowflake", "p": "İsim", "t": "kar tanesi" },
+  { "w": "rainbow", "p": "İsim", "t": "gökkuşağı" },
+  { "w": "towbar", "p": "İsim", "t": "Çeki demiri" }
+]
