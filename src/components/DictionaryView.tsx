@@ -43,7 +43,9 @@ import {
   searchGeneralDictionaryEnToTr,
   searchGeneralDictionaryTrToEn,
   hasGeneralDictEnPrefix,
+  hasGeneralDictTrExact,
   hasGeneralDictTrPrefix,
+  hasExactOutsideParenTurkishPiece,
   findExactInGeneralDictionary,
   ensureGeneralDictionaryLoaded,
   getSecondaryPosMeaningsForPrepWord,
@@ -583,6 +585,7 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
 
   // Progressive batch rendering for scaling smoothly to 1000+ words
   const [visibleBatchCount, setVisibleBatchCount] = useState(30);
+  const [visibleOfflineBatchCount, setVisibleOfflineBatchCount] = useState(30);
 
   // Autocomplete dropdown & keyboard friendly states
   const [isInputFocused, setIsInputFocused] = useState(false);
@@ -764,6 +767,7 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
   // Reset pagination batch count when search or filters change
   useEffect(() => {
     setVisibleBatchCount(30);
+    setVisibleOfflineBatchCount(30);
   }, [searchQuery, cefrFilter, posFilter]);
 
   // Authoritative lookup map & Set of all Tier-1 Prep Cards words (strict zero-collision & Defterim save priority)
@@ -782,10 +786,13 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
     return map;
   }, [words]);
 
-  const prepLowerSet = useMemo(() => {
+  // Strict en-US lowercased Set of Tier-1 English headwords for exact cross-tier deduplication
+  const tier1EnLowerSet = useMemo(() => {
     const set = new Set<string>();
     for (let i = 0; i < words.length; i++) {
-      const lower = toEnglishLookupLower(words[i].word.trim());
+      const entry = words[i];
+      if (entry.isGeneralDict || entry.isOnlineDict) continue;
+      const lower = entry.word.trim().toLocaleLowerCase('en-US');
       if (lower) set.add(lower);
     }
     return set;
@@ -804,14 +811,10 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
 
   // Automatic search direction detection with exact-match-before-prefix priority:
   //  (1) Turkish-specific char (ğ, ü, ş, ı, ö, ç, İ) -> TR->EN
-  //  (2) EN_TR_HOMOGRAPHS exact match -> EN->TR (keeps homograph redirect strip)
-  //  (3) Tier 1 (dictionaryData.json) EN exact match -> EN->TR (suppresses Tier 2)
-  //  (4) Tier 1 (dictionaryData.json) TR exact match -> TR->EN (preserves masa, para, etc.)
-  //  (5) Tier 2 (sozluk.json) EN exact match (ASCII .toLowerCase()) -> EN->TR (prevents "mind" -> "mat: minder")
-  //  (6) Tier 1 EN startsWith -> EN->TR
-  //  (7) Tier 1 TR startsWith -> TR->EN
-  //  (8) Tier 2 EN startsWith -> EN->TR
-  //  (9) Tier 2 TR startsWith -> TR->EN
+  //  (2) Exact English headword match (en-US lowercase) across Tier 1 & Tier 2 (incl. EN_TR_HOMOGRAPHS) -> EN->TR
+  //  (3) Exact Turkish meaning piece (outside-parentheses ','/';' split, length >= 2) across Tier 1 then Tier 2 -> TR->EN
+  //      (ensures words like "et" -> "meat" resolve to TR->EN before English startsWith checks like "ethical")
+  //  (4) Prefix / fallback checks: Tier 1 EN startsWith -> Tier 1 TR startsWith -> Tier 2 EN startsWith -> Tier 2 TR startsWith
   const autoDirection: SearchDirection = useMemo(() => {
     const trimmed = searchQuery.trim();
     if (!trimmed) return 'en-tr';
@@ -821,56 +824,76 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
       return 'tr-en';
     }
 
-    const enLower = trimmed.toLowerCase();
+    const enLower = trimmed.toLocaleLowerCase('en-US');
     const normQuery = normalizeForSearch(trimmed);
     const trLower = trimmed.toLocaleLowerCase('tr-TR');
 
-    // (2) Homograph exact match -> EN->TR (warning strip stays active)
+    // (2a) Homograph exact match -> EN->TR (warning strip stays active)
     if (EN_TR_HOMOGRAPHS.has(trLower)) {
       return 'en-tr';
     }
 
-    // (3) Tier 1 EN exact match -> EN->TR
-    if (tier1ByLowerMap.has(enLower)) {
+    // (2b) Tier 1 exact EN headword match -> EN->TR
+    if (tier1EnLowerSet.has(enLower)) {
       return 'en-tr';
     }
     for (let i = 0; i < words.length; i++) {
       const entry = words[i];
       if (entry.isGeneralDict || entry.isOnlineDict) continue;
       const idx = getWordSearchIndex(entry);
-      if (entry.word.trim().toLowerCase() === enLower || (normQuery && idx.wordNorm === normQuery)) {
+      if (
+        entry.word.trim().toLocaleLowerCase('en-US') === enLower ||
+        (normQuery && idx.wordNorm === normQuery)
+      ) {
         return 'en-tr';
       }
     }
 
-    // (4) Tier 1 TR exact match -> TR->EN
-    for (let i = 0; i < words.length; i++) {
-      const entry = words[i];
-      if (entry.isGeneralDict || entry.isOnlineDict) continue;
-      const idx = getWordSearchIndex(entry);
-      for (let s = 0; s < idx.meaningSenses.length; s++) {
-        if (idx.meaningSenses[s].lower === trLower) {
-          return 'tr-en';
-        }
-      }
-    }
-
-    // (5) Tier 2 (in-memory sozluk.json) EN exact match (ASCII case-insensitive) -> EN->TR
+    // (2c) Tier 2 (sozluk.json) exact EN headword match -> EN->TR
     if (isGeneralDictLoaded && findExactInGeneralDictionary(enLower)) {
       return 'en-tr';
     }
 
-    // (6) Tier 1 EN startsWith -> EN->TR
+    // (3) NEW: Exact Turkish meaning piece BEFORE any EN startsWith prefix checks (ONLY if length >= 2)
+    if (trimmed.length >= 2) {
+      for (let i = 0; i < words.length; i++) {
+        const entry = words[i];
+        if (entry.isGeneralDict || entry.isOnlineDict) continue;
+        const rawMeaning = entry.trMeaning || entry.meaning || '';
+        if (rawMeaning.includes('(')) {
+          if (hasExactOutsideParenTurkishPiece(rawMeaning.toLocaleLowerCase('tr-TR'), trLower)) {
+            return 'tr-en';
+          }
+        } else {
+          const idx = getWordSearchIndex(entry);
+          for (let s = 0; s < idx.meaningSenses.length; s++) {
+            if (idx.meaningSenses[s].lower === trLower) {
+              return 'tr-en';
+            }
+          }
+        }
+      }
+
+      if (isGeneralDictLoaded && hasGeneralDictTrExact(trimmed, tier1EnLowerSet)) {
+        return 'tr-en';
+      }
+    }
+
+    // (4) Prefix & fallback checks
+    // Tier 1 EN startsWith -> EN->TR
     for (let i = 0; i < words.length; i++) {
       const entry = words[i];
       if (entry.isGeneralDict || entry.isOnlineDict) continue;
       const idx = getWordSearchIndex(entry);
-      if (entry.word.trim().toLowerCase().startsWith(enLower) || (normQuery && idx.wordNorm.startsWith(normQuery))) {
+      if (
+        entry.word.trim().toLocaleLowerCase('en-US').startsWith(enLower) ||
+        (normQuery && idx.wordNorm.startsWith(normQuery))
+      ) {
         return 'en-tr';
       }
     }
 
-    // (7) Tier 1 TR startsWith -> TR->EN
+    // Tier 1 TR startsWith -> TR->EN
     for (let i = 0; i < words.length; i++) {
       const entry = words[i];
       if (entry.isGeneralDict || entry.isOnlineDict) continue;
@@ -882,18 +905,18 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
       }
     }
 
-    // (8) Tier 2 EN startsWith -> EN->TR
-    if (hasGeneralDictEnPrefix(enLower, prepLowerSet)) {
+    // Tier 2 EN startsWith -> EN->TR
+    if (hasGeneralDictEnPrefix(enLower, tier1EnLowerSet)) {
       return 'en-tr';
     }
 
-    // (9) Tier 2 TR startsWith -> TR->EN
-    if (hasGeneralDictTrPrefix(trimmed, prepLowerSet)) {
+    // Tier 2 TR startsWith -> TR->EN
+    if (hasGeneralDictTrPrefix(trimmed, tier1EnLowerSet)) {
       return 'tr-en';
     }
 
     return 'en-tr';
-  }, [searchQuery, words, tier1ByLowerMap, prepLowerSet, isGeneralDictLoaded, generalDictVersion]);
+  }, [searchQuery, words, tier1EnLowerSet, isGeneralDictLoaded, generalDictVersion]);
 
   const effectiveDirection: SearchDirection = manualDirection ?? autoDirection;
 
@@ -1155,20 +1178,23 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
       }
     }
 
-    // STEP 2: Always merge in-memory Tier 2 (sozluk.json) when CEFR filter is 'Tümü'
+    // STEP 2: Merge in-memory Tier 2 (sozluk.json) when CEFR filter is 'Tümü' and query length >= 2
     const offlinePrimary: TrToEnMatch[] = [];
     const offlineSecondary: TrToEnMatch[] = [];
 
-    if (cefrFilter === 'Tümü') {
+    if (cefrFilter === 'Tümü' && trimmed.length >= 2) {
       const offlineHits = searchGeneralDictionaryTrToEn(
         trimmed,
         300,
-        prepLowerSet,
+        tier1EnLowerSet,
         prepPrimary.length
       );
       for (let i = 0; i < offlineHits.length; i++) {
         const hit = offlineHits[i];
         if (!matchesPartOfSpeechFilter(hit.entry, posFilter)) continue;
+
+        const enKey = hit.entry.word.trim().toLocaleLowerCase('en-US');
+        if (!enKey || tier1EnLowerSet.has(enKey)) continue;
 
         const wordLower = toEnglishLookupLower(hit.entry.word.trim());
         const pairKey = `${hit.matchedSenseLower}::${wordLower}`;
@@ -1202,7 +1228,7 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
     };
   }, [
     words,
-    prepLowerSet,
+    tier1EnLowerSet,
     searchQuery,
     effectiveDirection,
     cefrFilter,
@@ -1213,14 +1239,14 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
     homographTrMatches,
   ]);
 
-  // Live Autocomplete Pop-up (Strict Tier-1-First if/else, exact match on top, max 8 items)
+  // Live Autocomplete Pop-up (Dual-layer deduplicated: Tier 1 first, fill remaining slots from Tier 2 up to 8)
   const suggestions = useMemo<SuggestionItem[]>(() => {
     const rawTrimmed = searchQuery.trim();
     if (!rawTrimmed) return [];
 
     const MAX_SUGGESTIONS = 8;
 
-    // TR->EN mode: reuse top 8 strictly-cascaded Turkish sense rows (Tier 1 only if found, else Tier 2)
+    // TR->EN mode: reuse top 8 deduplicated merged Tier 1 + Tier 2 Turkish sense rows
     if (effectiveDirection === 'tr-en') {
       return trToEnMatches.slice(0, MAX_SUGGESTIONS).map((grp) => ({
         mode: 'tr-en',
@@ -1231,8 +1257,8 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
       }));
     }
 
-    // EN->TR mode: STEP 1 -> Scan ONLY Tier 1 (Prep Cards)
-    const queryEnLower = toEnglishLookupLower(rawTrimmed);
+    // EN->TR mode: STEP 1 -> Scan Tier 1 (Prep Cards)
+    const queryEnLower = rawTrimmed.toLocaleLowerCase('en-US');
     const normQuery = normalizeForSearch(rawTrimmed);
     if (!normQuery) return [];
 
@@ -1242,12 +1268,13 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
     for (let i = 0; i < words.length; i++) {
       const item = words[i];
       if (item.isGeneralDict || item.isOnlineDict) continue;
+      const itemEnLower = item.word.trim().toLocaleLowerCase('en-US');
       const index = getWordSearchIndex(item);
-      if (index.wordLower === queryEnLower || index.wordNorm === normQuery) {
+      if (itemEnLower === queryEnLower || index.wordNorm === normQuery) {
         prepExact.push(item);
         continue;
       }
-      if (index.wordLower.startsWith(queryEnLower) || index.wordNorm.startsWith(normQuery)) {
+      if (itemEnLower.startsWith(queryEnLower) || index.wordNorm.startsWith(normQuery)) {
         prepEnStarts.push(item);
       }
     }
@@ -1262,12 +1289,13 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
 
     const ordered: SuggestionItem[] = [];
     const seen = new Set<string>();
-    const pushUnique = (list: WordEntry[]) => {
+    const pushUnique = (list: WordEntry[], skipTier1Duplicates = false) => {
       for (let i = 0; i < list.length && ordered.length < MAX_SUGGESTIONS; i++) {
         const item = list[i];
-        const lower = toEnglishLookupLower(item.word.trim());
-        if (!lower || seen.has(lower)) continue;
-        seen.add(lower);
+        const enKey = item.word.trim().toLocaleLowerCase('en-US');
+        if (!enKey || seen.has(enKey)) continue;
+        if (skipTier1Duplicates && tier1EnLowerSet.has(enKey)) continue;
+        seen.add(enKey);
         ordered.push({
           mode: 'en-tr',
           rowKey: item.id,
@@ -1276,57 +1304,42 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
       }
     };
 
-    // IF Tier 1 has >= 1 match:
-    // - If Tier 1 already has an exact match -> DO NOT query Tier 2 at all.
-    // - If Tier 1 has ONLY prefix matches (no exact match) -> rescue ONLY the single exact match
-    //   from Tier 2 at index 0 (never mix Tier-2 startsWith/partial entries into Tier-1 results).
-    if (prepExact.length > 0 || prepEnStarts.length > 0) {
-      if (prepExact.length > 0) {
-        pushUnique(prepExact);
-      } else {
-        let rescuedExact: WordEntry | null = null;
-        try {
-          rescuedExact = findExactInGeneralDictionary(queryEnLower);
-        } catch {
-          rescuedExact = null;
-        }
-        if (
-          rescuedExact &&
-          !tier1ByLowerMap.has(toEnglishLookupLower(rescuedExact.word.trim()))
-        ) {
-          pushUnique([rescuedExact]);
-        }
+    // Push Tier 1 exact match first; if Tier 1 has no exact match and query >= 2 chars,
+    // rescue an exact Tier-2 match (e.g. "mind") to index 0 before prefix rows.
+    if (prepExact.length > 0) {
+      pushUnique(prepExact);
+    } else if (rawTrimmed.length >= 2) {
+      let rescuedExact: WordEntry | null = null;
+      try {
+        rescuedExact = findExactInGeneralDictionary(queryEnLower);
+      } catch {
+        rescuedExact = null;
       }
-      pushUnique(prepEnStarts);
-      return ordered;
+      if (rescuedExact) {
+        pushUnique([rescuedExact], true);
+      }
     }
 
-    // STEP 2: Tier 1 returned 0 matches -> ONLY NOW query Tier 2 (Offline General Dict)
-    let exactOff: WordEntry | null = null;
-    try {
-      exactOff = findExactInGeneralDictionary(queryEnLower);
-    } catch {
-      exactOff = null;
+    pushUnique(prepEnStarts);
+
+    // STEP 2: Fill remaining preview slots up to MAX_SUGGESTIONS from Tier 2 (only when query >= 2 chars)
+    if (ordered.length < MAX_SUGGESTIONS && rawTrimmed.length >= 2) {
+      const offlineEnList = searchGeneralDictionaryEnToTr(
+        rawTrimmed,
+        MAX_SUGGESTIONS + 8,
+        tier1EnLowerSet
+      );
+      const offlineExact = offlineEnList.filter(
+        (item) => item.word.trim().toLocaleLowerCase('en-US') === queryEnLower
+      );
+      pushUnique(offlineExact, true);
+      pushUnique(offlineEnList, true);
     }
-    if (exactOff && !tier1ByLowerMap.has(toEnglishLookupLower(exactOff.word.trim()))) {
-      pushUnique([exactOff]);
-    }
-    const offlineEnList = searchGeneralDictionaryEnToTr(
-      rawTrimmed,
-      MAX_SUGGESTIONS + 4,
-      prepLowerSet
-    );
-    const offlineExact = offlineEnList.filter(
-      (item) => toEnglishLookupLower(item.word.trim()) === queryEnLower
-    );
-    pushUnique(offlineExact);
-    pushUnique(offlineEnList);
 
     return ordered;
   }, [
     words,
-    tier1ByLowerMap,
-    prepLowerSet,
+    tier1EnLowerSet,
     searchQuery,
     effectiveDirection,
     trToEnMatches,
@@ -1760,15 +1773,39 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
     }, 2200);
   };
 
-  // Strict Cascading EN->TR Pipeline (if Tier 1 has matches -> NEVER search Tier 2; else -> Tier 2)
-  const { localMatches, isEnFromGeneralDict } = useMemo(() => {
+  // Dual-Layer EN->TR Pipeline:
+  // Always compute Tier 1 (Prep Cards) and, when query length >= 2 and CEFR is 'Tümü',
+  // also compute deduplicated Tier 2 (Offline General Dictionary) matches so Tier-2 words
+  // (e.g. "ethic", "ethicality") are never hidden when Tier 1 matches ("ethical").
+  const { tier1EnMatches, tier2EnMatches } = useMemo(() => {
     const trimmedQuery = searchQuery.trim();
 
     if (!trimmedQuery || effectiveDirection === 'tr-en') {
-      return { localMatches: [] as WordEntry[], isEnFromGeneralDict: false };
+      return { tier1EnMatches: [] as WordEntry[], tier2EnMatches: [] as WordEntry[] };
     }
 
-    // STEP 1: Scan ONLY Tier 1 (Prep Cards) English headwords
+    const queryEnLower = trimmedQuery.toLocaleLowerCase('en-US');
+    const normQuery = normalizeForSearch(trimmedQuery);
+    const queryTokens = splitNormalizedTokens(normQuery);
+
+    const sortEnList = (list: WordEntry[]) =>
+      [...list].sort((a, b) => {
+        const priorityDiff =
+          getSearchMatchPriority(b, queryEnLower, normQuery, queryTokens) -
+          getSearchMatchPriority(a, queryEnLower, normQuery, queryTokens);
+        if (priorityDiff !== 0) return priorityDiff;
+
+        const stageA = a.isGeneralDict ? 1 : 0;
+        const stageB = b.isGeneralDict ? 1 : 0;
+        if (stageA !== stageB) return stageA - stageB;
+
+        const lenDiff = a.word.trim().length - b.word.trim().length;
+        if (lenDiff !== 0) return lenDiff;
+
+        return a.word.trim().localeCompare(b.word.trim(), 'en', { sensitivity: 'base' });
+      });
+
+    // STEP 1: Scan Tier 1 (Prep Cards) English headwords
     const primaryMatches = words.filter((item) => {
       if (item.isGeneralDict || item.isOnlineDict) return false;
 
@@ -1789,64 +1826,69 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
       return fastMatchEnglishWord(item, trimmedQuery);
     });
 
-    // IF Tier 1 found >= 1 match:
-    // - If Tier 1 already has an exact match -> DO NOT query Tier 2 at all.
-    // - If Tier 1 has NO exact match -> rescue ONLY the single exact match from Tier 2 at index 0
-    //   without mixing any Tier-2 startsWith/partial results into the Tier-1 list.
-    if (primaryMatches.length > 0) {
-      const queryEnLower = toEnglishLookupLower(trimmedQuery);
-      const normQuery = normalizeForSearch(trimmedQuery);
+    const dedupedTier1 = sortEnList(deduplicateByEnglishWord(primaryMatches));
+    let rescuedExactKey: string | null = null;
+    let finalTier1 = dedupedTier1;
+
+    // Preserve exact Tier-2 rescue at index 0 when Tier 1 has only prefix matches (e.g. "mind")
+    if (dedupedTier1.length > 0 && cefrFilter === 'Tümü' && trimmedQuery.length >= 2) {
       const hasTier1ExactMatch =
-        tier1ByLowerMap.has(queryEnLower) ||
-        primaryMatches.some((item) => {
+        tier1EnLowerSet.has(queryEnLower) ||
+        dedupedTier1.some((item) => {
           const idx = getWordSearchIndex(item);
-          return idx.wordLower === queryEnLower || idx.wordNorm === normQuery;
+          return (
+            item.word.trim().toLocaleLowerCase('en-US') === queryEnLower ||
+            idx.wordNorm === normQuery
+          );
         });
 
-      if (!hasTier1ExactMatch && cefrFilter === 'Tümü') {
+      if (!hasTier1ExactMatch) {
         let rescuedExact: WordEntry | null = null;
         try {
           rescuedExact = findExactInGeneralDictionary(queryEnLower);
         } catch {
           rescuedExact = null;
         }
-        if (
-          rescuedExact &&
-          !tier1ByLowerMap.has(toEnglishLookupLower(rescuedExact.word.trim())) &&
-          matchesPartOfSpeechFilter(rescuedExact, posFilter)
-        ) {
-          return {
-            localMatches: deduplicateByEnglishWord([rescuedExact, ...primaryMatches]),
-            isEnFromGeneralDict: false,
-          };
+        if (rescuedExact) {
+          const rescuedKey = rescuedExact.word.trim().toLocaleLowerCase('en-US');
+          if (
+            rescuedKey &&
+            !tier1EnLowerSet.has(rescuedKey) &&
+            matchesPartOfSpeechFilter(rescuedExact, posFilter)
+          ) {
+            rescuedExactKey = rescuedKey;
+            finalTier1 = [rescuedExact, ...dedupedTier1];
+          }
         }
       }
-
-      return {
-        localMatches: deduplicateByEnglishWord(primaryMatches),
-        isEnFromGeneralDict: false,
-      };
     }
 
-    if (cefrFilter !== 'Tümü') {
-      return { localMatches: [], isEnFromGeneralDict: false };
+    // STEP 2: Compute Tier 2 (Offline General Dictionary) whenever query length >= 2 & CEFR is 'Tümü'
+    let finalTier2: WordEntry[] = [];
+    if (cefrFilter === 'Tümü' && trimmedQuery.length >= 2) {
+      const rawOffline = searchGeneralDictionaryEnToTr(trimmedQuery, 150, tier1EnLowerSet);
+      const seenTier2 = new Set<string>();
+      const filteredOffline: WordEntry[] = [];
+      for (let i = 0; i < rawOffline.length; i++) {
+        const item = rawOffline[i];
+        if (!matchesPartOfSpeechFilter(item, posFilter)) continue;
+        const enKey = item.word.trim().toLocaleLowerCase('en-US');
+        if (!enKey || tier1EnLowerSet.has(enKey) || enKey === rescuedExactKey || seenTier2.has(enKey)) {
+          continue;
+        }
+        seenTier2.add(enKey);
+        filteredOffline.push(item);
+      }
+      finalTier2 = sortEnList(filteredOffline);
     }
-
-    // STEP 2: Tier 1 returned 0 matches -> ONLY NOW search Tier 2 (Offline General Dictionary)
-    const offlineMatches = deduplicateByEnglishWord(
-      searchGeneralDictionaryEnToTr(trimmedQuery, 40, prepLowerSet).filter((item) =>
-        matchesPartOfSpeechFilter(item, posFilter)
-      )
-    );
 
     return {
-      localMatches: offlineMatches,
-      isEnFromGeneralDict: offlineMatches.length > 0,
+      tier1EnMatches: finalTier1,
+      tier2EnMatches: finalTier2,
     };
   }, [
     words,
-    tier1ByLowerMap,
-    prepLowerSet,
+    tier1EnLowerSet,
     cefrFilter,
     posFilter,
     searchQuery,
@@ -1856,7 +1898,9 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
   ]);
 
   const hasLocalResults =
-    effectiveDirection === 'tr-en' ? trToEnMatches.length > 0 : localMatches.length > 0;
+    effectiveDirection === 'tr-en'
+      ? trToEnMatches.length > 0
+      : tier1EnMatches.length > 0 || tier2EnMatches.length > 0;
 
   // Stage 3: Automatic Online Lookup (500ms debounced on typing, 0ms on Enter/Arrow)
   // Triggered ONLY when NEITHER Stage 1 (2,575 Prep Cards) NOR Stage 2 (public/sozluk.json) returned results.
@@ -1977,66 +2021,30 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
     }
   };
 
-  // Final render-ready list:
-  // - Empty search query -> strictly sorted A-Z by English word at the very last step before returning
-  // - Active search query -> Stage 1 (Prep Cards) strictly ordered before Stage 2 (public/sozluk.json),
-  //   sorted by word-start/word-boundary match priority with A-Z tie-breaker
-  const filteredWords = useMemo(() => {
-    const trimmedQuery = searchQuery.trim();
+  // Active render lists for dual-layer EN->TR & online fallback
+  const activePrepCards = useMemo<WordEntry[]>(() => {
+    if (!searchQuery.trim() || effectiveDirection === 'tr-en') return [];
+    return tier1EnMatches;
+  }, [searchQuery, effectiveDirection, tier1EnMatches]);
 
-    if (!trimmedQuery || effectiveDirection === 'tr-en') {
-      return [] as WordEntry[];
-    }
-
-    const queryEnLower = toEnglishLookupLower(trimmedQuery);
-    const normQuery = normalizeForSearch(trimmedQuery);
-    const queryTokens = splitNormalizedTokens(normQuery);
-
-    const sortBySearchPriority = (list: WordEntry[]) =>
-      [...list].sort((a, b) => {
-        const priorityDiff =
-          getSearchMatchPriority(b, queryEnLower, normQuery, queryTokens) -
-          getSearchMatchPriority(a, queryEnLower, normQuery, queryTokens);
-        if (priorityDiff !== 0) return priorityDiff;
-
-        // Stage 1 (Prep Cards) always precedes Stage 2 (Offline General Dictionary) on equal priority
-        const stageA = a.isGeneralDict ? 1 : 0;
-        const stageB = b.isGeneralDict ? 1 : 0;
-        if (stageA !== stageB) return stageA - stageB;
-
-        return a.word.trim().localeCompare(b.word.trim(), 'en', { sensitivity: 'base' });
-      });
-
-    if (onlineResults.length > 0 && !hasLocalResults) {
+  const activeOfflineEnWords = useMemo<WordEntry[]>(() => {
+    if (!searchQuery.trim() || effectiveDirection === 'tr-en') return [];
+    if (!hasLocalResults && onlineResults.length > 0) {
       return deduplicateByEnglishWord(onlineResults);
     }
+    return tier2EnMatches;
+  }, [searchQuery, effectiveDirection, hasLocalResults, onlineResults, tier2EnMatches]);
 
-    return sortBySearchPriority(deduplicateByEnglishWord(localMatches));
-  }, [localMatches, onlineResults, hasLocalResults, searchQuery, effectiveDirection]);
-
-  // Strict Tier-1 vs Tier-2 mutual exclusion flags:
-  // If Tier 1 matched (>= 1 Prep Card), Tier 2 table & offline banner are NEVER shown.
-  // When a single Tier-2 exact match was rescued into Tier-1 results, keep it at index 0.
-  const activePrepCards = useMemo<WordEntry[]>(() => {
-    if (!searchQuery.trim()) return [];
-    // TR->EN always renders the unified merged 50/50 table (Tier 1 + Tier 2)
-    if (effectiveDirection === 'tr-en') {
-      return [];
-    }
-    return isEnFromGeneralDict
-      ? []
-      : filteredWords.filter((w) => !w.isOnlineDict);
-  }, [
-    searchQuery,
-    effectiveDirection,
-    isEnFromGeneralDict,
-    filteredWords,
-  ]);
+  const totalCombinedResultCount =
+    effectiveDirection === 'tr-en'
+      ? trToEnMatches.length
+      : activePrepCards.length + activeOfflineEnWords.length;
 
   const isShowingPrepTier = activePrepCards.length > 0;
+  // "Hazırlık kartlarında bulunamadı..." banner ONLY shows when Tier 1 returned 0 results
   const isFromGeneralDict =
     !isShowingPrepTier &&
-    (effectiveDirection === 'tr-en' ? isTrFromGeneralDict : isEnFromGeneralDict);
+    (effectiveDirection === 'tr-en' ? isTrFromGeneralDict : tier2EnMatches.length > 0);
   const isFromOnlineDict = !isShowingPrepTier && onlineResults.length > 0 && !hasLocalResults;
 
   // Pronunciation handler - ONLY used for English target words and English example sentences
@@ -2209,6 +2217,274 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
         Türkçeden ara →
       </span>
     </button>
+  );
+
+  // Reusable 50/50 EN->TR Table Renderer for Tier 2 (Offline General Dictionary) and Online Fallback
+  const renderEnTrOfflineTable = (
+    entries: WordEntry[],
+    batchCount: number,
+    onLoadMore: () => void,
+    allowHomographStrip: boolean
+  ) => (
+    <>
+      <div
+        className={`rounded-3xl border overflow-hidden shadow-xs transition-colors ${
+          isDark
+            ? 'bg-[#1e293b] border-[#334155]'
+            : 'bg-[#ffffff] border-[#e2e8f0]'
+        }`}
+      >
+        {/* 50/50 Table Column Header (EN -> TR) */}
+        <div
+          className={`grid grid-cols-2 border-b text-[11px] font-bold tracking-wide ${
+            isDark
+              ? 'bg-[#0f172a] border-[#334155] text-[#94a3b8]'
+              : 'bg-[#f8fafc] border-[#e2e8f0] text-[#64748b]'
+          }`}
+        >
+          <div
+            className={`py-2.5 pl-4 pr-3 sm:pl-5 sm:pr-4 border-r text-left ${
+              isDark ? 'border-[#334155]' : 'border-[#e2e8f0]'
+            }`}
+          >
+            İngilizce
+          </div>
+          <div className="py-2.5 pl-3 pr-3 sm:pl-4 sm:pr-4 text-left">
+            Türkçe
+          </div>
+        </div>
+
+        {entries.slice(0, batchCount).map((item, idx) => {
+          const isSpeakingWord = speakingId === `word-${item.id}`;
+          const isSpeakingEx = speakingId === `ex-${item.id}`;
+          const isHighlighted = highlightedWordId === item.id;
+          const canonicalFavId = item.isGeneralDict
+            ? `offline_${toEnglishLookupLower(item.word.trim())}`
+            : item.isOnlineDict
+            ? `online_${toEnglishLookupLower(item.word.trim())}`
+            : item.id;
+          const isFav = Boolean(
+            item.isFavorite ||
+              favoriteIds?.has(item.id) ||
+              favoriteIds?.has(canonicalFavId) ||
+              resolvedFavoriteWordsLower.has(toEnglishLookupLower(item.word.trim()))
+          );
+          const fullPosText = item.posLabel || getPosTurkishLabel(item.partOfSpeech);
+          const compactPosText = fullPosText.split(/[,;/]/)[0].trim() || fullPosText;
+          const isRealOnlineExample = Boolean(
+            item.isOnlineDict &&
+              item.enExample &&
+              item.enExample.trim().length > 0 &&
+              !item.enExample.includes('is used in English academic and general contexts')
+          );
+          const canExpandOnlineRow = Boolean(item.isOnlineDict && isRealOnlineExample);
+          const isExpanded = canExpandOnlineRow && expandedCardId === item.id;
+
+          const handleEnTrRowClick = () => {
+            if (canExpandOnlineRow) {
+              setExpandedCardId(isExpanded ? null : item.id);
+            } else {
+              setFocusedSelection({ mode: 'en-tr-single', entry: item });
+              setHighlightedWordId(item.id);
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }
+          };
+
+          return (
+            <React.Fragment key={item.id}>
+              <article
+                id={`word-card-${item.id}`}
+                className={`border-b last:border-b-0 transition-colors ${
+                  isDark ? 'border-[#334155]' : 'border-[#e2e8f0]'
+                }`}
+              >
+                <div
+                  role="button"
+                  tabIndex={0}
+                  aria-expanded={canExpandOnlineRow ? isExpanded : undefined}
+                  onClick={handleEnTrRowClick}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      handleEnTrRowClick();
+                    }
+                  }}
+                  className={`grid grid-cols-2 items-stretch cursor-pointer select-none transition-colors ${
+                    isHighlighted
+                      ? isDark
+                        ? 'bg-[#064e3b]'
+                        : 'bg-[#ecfdf5]'
+                      : isExpanded
+                      ? isDark
+                        ? 'bg-[#0f172a]'
+                        : 'bg-[#f8fafc]'
+                      : isDark
+                      ? 'hover:bg-[#0f172a] active:bg-[#064e3b]'
+                      : 'hover:bg-[#f8fafc] active:bg-[#ecfdf5]'
+                  }`}
+                >
+                  {/* Left Column (50%): English word + inline speaker button + POS badge */}
+                  <div
+                    className={`py-3.5 pl-4 pr-2.5 sm:pl-5 sm:pr-4 border-r text-left flex flex-wrap items-center content-center gap-x-1.5 gap-y-1 min-w-0 ${
+                      isDark ? 'border-[#334155]' : 'border-[#e2e8f0]'
+                    }`}
+                  >
+                    <h2
+                      className={`text-sm sm:text-base font-bold font-['Outfit'] tracking-tight break-words text-left ${
+                        isDark ? 'text-[#f8fafc]' : 'text-[#0f172a]'
+                      }`}
+                    >
+                      {item.word}
+                    </h2>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleSpeakEnglish(item.word, `word-${item.id}`);
+                      }}
+                      className={`p-1 rounded-lg transition-colors cursor-pointer shrink-0 ${
+                        isSpeakingWord
+                          ? isDark
+                            ? 'text-[#818cf8] bg-[#1e1b4b] animate-pulse'
+                            : 'text-[#4f46e5] bg-[#eef2ff] animate-pulse'
+                          : isDark
+                          ? 'text-[#94a3b8] hover:text-[#818cf8] hover:bg-[#1e293b]'
+                          : 'text-[#64748b] hover:text-[#4f46e5] hover:bg-[#eef2ff]'
+                      }`}
+                      title={`${item.word} telaffuzunu dinle`}
+                      aria-label={`İngilizce telaffuz: ${item.word}`}
+                    >
+                      <Volume2 width={14} height={14} fill="none" stroke="currentColor" className="w-3.5 h-3.5" />
+                    </button>
+                    <span
+                      className={`text-[10px] sm:text-[11px] font-semibold px-1.5 py-0.5 rounded-md shrink-0 leading-none ${getPosBadgeClass(
+                        item.partOfSpeech
+                      )}`}
+                    >
+                      {compactPosText}
+                    </span>
+                  </div>
+
+                  {/* Right Column (50%): Wide Turkish meaning + compact actions */}
+                  <div className="py-3.5 pl-3 pr-2.5 sm:pl-4 sm:pr-3.5 text-left flex items-center gap-2 min-w-0">
+                    <span
+                      className={`flex-1 min-w-0 text-sm sm:text-base font-medium leading-snug break-words text-left ${
+                        isDark ? 'text-[#e2e8f0]' : 'text-[#1e293b]'
+                      }`}
+                    >
+                      {item.trMeaning}
+                    </span>
+
+                    <div className="flex items-center gap-1 shrink-0">
+                      {renderReportFlagButton(
+                        {
+                          word: item.word,
+                          meaning: item.trMeaning || item.meaning || '',
+                          layer: getWordReportLayer(item),
+                        },
+                        'compact'
+                      )}
+                      {renderFavoriteHeartButton(isFav, () =>
+                        handleSaveToDefterim(canonicalFavId, item)
+                      )}
+
+                      {canExpandOnlineRow && (
+                        <span
+                          className={`p-0.5 rounded-md ${
+                            isDark ? 'text-[#94a3b8]' : 'text-[#64748b]'
+                          }`}
+                          aria-hidden="true"
+                        >
+                          {isExpanded ? (
+                            <ChevronUp width={16} height={16} fill="none" stroke="currentColor" className="w-4 h-4" />
+                          ) : (
+                            <ChevronDown width={16} height={16} fill="none" stroke="currentColor" className="w-4 h-4" />
+                          )}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Expandable Example Sentence Drawer (ONLY for Stage-3 Online results that have a real example) */}
+                {isExpanded && canExpandOnlineRow && (
+                  <div
+                    data-swipe-lock="true"
+                    className={`px-4 py-3.5 sm:px-5 border-t space-y-2.5 animate-in fade-in duration-150 ${
+                      isDark
+                        ? 'bg-[#0f172a] border-[#334155]'
+                        : 'bg-[#f8fafc] border-[#e2e8f0]'
+                    }`}
+                  >
+                    <div
+                      className={`rounded-2xl p-3.5 sm:p-4 border space-y-1.5 ${
+                        isDark
+                          ? 'bg-[#1e293b] border-[#334155]'
+                          : 'bg-[#ffffff] border-[#e2e8f0]'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <p
+                          className={`text-sm font-semibold leading-relaxed ${
+                            isDark ? 'text-[#f8fafc]' : 'text-[#0f172a]'
+                          }`}
+                        >
+                          &ldquo;{item.enExample}&rdquo;
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => handleSpeakEnglish(item.enExample, `ex-${item.id}`)}
+                          className={`p-1.5 shrink-0 rounded-xl transition-colors cursor-pointer ${
+                            isSpeakingEx
+                              ? 'text-[#16a34a] animate-pulse'
+                              : isDark
+                              ? 'text-[#94a3b8] hover:text-[#34d399]'
+                              : 'text-[#475569] hover:text-[#16a34a]'
+                          }`}
+                          title="İngilizce örnek cümleyi dinle"
+                        >
+                          <Volume2 width={16} height={16} fill="none" stroke="currentColor" className="w-4 h-4" />
+                        </button>
+                      </div>
+                      {item.trExample && item.trExample.trim().length > 0 && (
+                        <p
+                          className={`text-xs sm:text-sm italic ${
+                            isDark ? 'text-[#94a3b8]' : 'text-[#475569]'
+                          }`}
+                        >
+                          &ldquo;{item.trExample}&rdquo;
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </article>
+              {allowHomographStrip &&
+                idx === 0 &&
+                !isDropdownOpen &&
+                showHomographTrHint &&
+                renderHomographTrStrip('table')}
+            </React.Fragment>
+          );
+        })}
+      </div>
+
+      {entries.length > batchCount && (
+        <div className="pt-2 pb-4 text-center">
+          <button
+            type="button"
+            onClick={onLoadMore}
+            className={`w-full sm:w-auto px-8 py-3.5 rounded-2xl border text-sm font-bold shadow-xs hover:shadow-md transition-all cursor-pointer inline-flex items-center justify-center gap-2 ${
+              isDark
+                ? 'bg-[#1e293b] border-[#334155] text-[#34d399] hover:bg-[#334155]'
+                : 'bg-[#ffffff] border-[#e2e8f0] text-[#16a34a] hover:bg-[#f8fafc]'
+            }`}
+          >
+            <span>Daha Fazla Kelime Göster</span>
+          </button>
+        </div>
+      )}
+    </>
   );
 
   return (
@@ -2482,7 +2758,7 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
                               role="option"
                               aria-selected={isSelected}
                               onClick={() => handleSelectSuggestion(sugItem)}
-                              className={`grid grid-cols-2 items-stretch border-b last:border-b-0 cursor-pointer transition-colors ${
+                              className={`flex items-stretch border-b last:border-b-0 cursor-pointer transition-colors ${
                                 isDark ? 'border-[#334155]' : 'border-[#e2e8f0]'
                               } ${
                                 isSelected
@@ -2495,7 +2771,7 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
                               }`}
                             >
                               <div
-                                className={`py-2.5 pl-3.5 pr-2.5 sm:pl-4 sm:pr-3 border-r text-left flex flex-wrap items-baseline content-center gap-x-1.5 gap-y-0.5 min-w-0 ${
+                                className={`flex-[1.08] min-w-0 border-r text-left flex flex-wrap items-center content-center gap-x-1.5 gap-y-1 px-2.5 sm:px-3 py-2.5 ${
                                   isDark ? 'border-[#334155]' : 'border-[#e2e8f0]'
                                 }`}
                               >
@@ -2516,7 +2792,7 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
                                   </span>
                                 )}
                               </div>
-                              <div className="py-2.5 pl-3 sm:pl-4 pr-3.5 text-left flex items-center min-w-0">
+                              <div className="flex-1 min-w-0 px-2.5 sm:px-3 py-2.5 text-left flex items-center">
                                 <span
                                   className={`text-xs sm:text-sm font-semibold break-words text-left min-w-0 ${
                                     isDark ? 'text-[#6ee7b7]' : 'text-[#047857]'
@@ -2535,7 +2811,7 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
                               role="option"
                               aria-selected={isSelected}
                               onClick={() => handleSelectSuggestion(sugItem)}
-                              className={`grid grid-cols-2 items-stretch border-b last:border-b-0 cursor-pointer transition-colors ${
+                              className={`flex items-stretch border-b last:border-b-0 cursor-pointer transition-colors ${
                                 isDark ? 'border-[#334155]' : 'border-[#e2e8f0]'
                               } ${
                                 isSelected
@@ -2548,7 +2824,7 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
                               }`}
                             >
                               <div
-                                className={`py-2.5 pl-3.5 pr-2.5 sm:pl-4 sm:pr-3 border-r text-left flex flex-wrap items-baseline content-center gap-x-1.5 gap-y-0.5 min-w-0 ${
+                                className={`flex-[1.08] min-w-0 border-r text-left flex flex-wrap items-center content-center gap-x-1.5 gap-y-1 px-2.5 sm:px-3 py-2.5 ${
                                   isDark ? 'border-[#334155]' : 'border-[#e2e8f0]'
                                 }`}
                               >
@@ -2567,7 +2843,7 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
                                   {compactPosText}
                                 </span>
                               </div>
-                              <div className="py-2.5 pl-3 sm:pl-4 pr-3.5 text-left flex items-center min-w-0">
+                              <div className="flex-1 min-w-0 px-2.5 sm:px-3 py-2.5 text-left flex items-center">
                                 <span
                                   className={`text-xs sm:text-sm font-medium break-words text-left min-w-0 ${
                                     isDark ? 'text-[#cbd5e1]' : 'text-[#334155]'
@@ -2598,7 +2874,10 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
                       }`}
                     >
                       <Filter width={13} height={13} fill="none" stroke="currentColor" className="w-3.5 h-3.5 shrink-0" />
-                      <span>Filtreleri ve Tümünü Gör</span>
+                      <span>
+                        Filtreleri ve Tümünü Gör
+                        {totalCombinedResultCount > 0 ? ` (${totalCombinedResultCount})` : ''}
+                      </span>
                       <ArrowRight width={13} height={13} fill="none" stroke="currentColor" className="w-3.5 h-3.5 shrink-0" />
                     </button>
                   </>
@@ -3224,7 +3503,10 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
                   </div>
 
                   <div className="space-y-2.5">
-                    {group.entries.map((entry) => {
+                    {[
+                      ...group.entries.filter((e) => !e.isGeneralDict && !e.isOnlineDict),
+                      ...group.entries.filter((e) => e.isGeneralDict || e.isOnlineDict),
+                    ].map((entry) => {
                       const cid = entry.id.startsWith('homograph_tr_')
                         ? entry.id
                         : entry.isGeneralDict
@@ -3238,50 +3520,64 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
                       );
                       const isSpeakingEntry = speakingId === `focus-tr-${group.rowKey}-${entry.id}`;
                       const entryPosText = entry.posLabel || getPosTurkishLabel(entry.partOfSpeech);
+                      const fullTrMeaning = (entry.trMeaning || entry.meaning || '').trim();
 
                       return (
                         <div
                           key={entry.id}
-                          className={`rounded-2xl px-3.5 py-3 border flex flex-wrap items-center justify-between gap-2.5 ${
+                          className={`rounded-2xl px-3.5 py-3 border flex items-start justify-between gap-2.5 ${
                             isDark
                               ? 'bg-[#0f172a] border-[#334155]'
                               : 'bg-[#f8fafc] border-[#e2e8f0]'
                           }`}
                         >
-                          <div className="flex flex-wrap items-center gap-2 min-w-0">
-                            <span
-                              className={`text-base sm:text-lg font-bold font-['Outfit'] tracking-tight ${
-                                isDark ? 'text-[#6ee7b7]' : 'text-[#047857]'
-                              }`}
-                            >
-                              {entry.word}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                handleSpeakEnglish(entry.word, `focus-tr-${group.rowKey}-${entry.id}`)
-                              }
-                              className={`p-1.5 rounded-xl transition-colors cursor-pointer ${
-                                isSpeakingEntry
-                                  ? isDark
-                                    ? 'text-[#818cf8] bg-[#1e1b4b] animate-pulse'
-                                    : 'text-[#4f46e5] bg-[#eef2ff] animate-pulse'
-                                  : isDark
-                                  ? 'text-[#94a3b8] hover:text-[#818cf8] hover:bg-[#1e293b]'
-                                  : 'text-[#64748b] hover:text-[#4f46e5] hover:bg-[#eef2ff]'
-                              }`}
-                              title="İngilizce telaffuzu dinle"
-                              aria-label={`İngilizce telaffuz: ${entry.word}`}
-                            >
-                              <Volume2 width={16} height={16} fill="none" stroke="currentColor" className="w-4 h-4" />
-                            </button>
-                            <span
-                              className={`text-[10px] sm:text-[11px] px-2 py-0.5 rounded-md ${getPosBadgeClass(
-                                entry.partOfSpeech
-                              )}`}
-                            >
-                              {entryPosText}
-                            </span>
+                          <div className="flex-1 min-w-0 space-y-1">
+                            <div className="flex flex-wrap items-center gap-2 min-w-0">
+                              <span
+                                className={`text-base sm:text-lg font-bold font-['Outfit'] tracking-tight break-words ${
+                                  isDark ? 'text-[#6ee7b7]' : 'text-[#047857]'
+                                }`}
+                              >
+                                {entry.word}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleSpeakEnglish(entry.word, `focus-tr-${group.rowKey}-${entry.id}`);
+                                }}
+                                className={`p-1.5 rounded-xl transition-colors cursor-pointer shrink-0 ${
+                                  isSpeakingEntry
+                                    ? isDark
+                                      ? 'text-[#818cf8] bg-[#1e1b4b] animate-pulse'
+                                      : 'text-[#4f46e5] bg-[#eef2ff] animate-pulse'
+                                    : isDark
+                                    ? 'text-[#94a3b8] hover:text-[#818cf8] hover:bg-[#1e293b]'
+                                    : 'text-[#64748b] hover:text-[#4f46e5] hover:bg-[#eef2ff]'
+                                }`}
+                                title="İngilizce telaffuzu dinle"
+                                aria-label={`İngilizce telaffuz: ${entry.word}`}
+                              >
+                                <Volume2 width={16} height={16} fill="none" stroke="currentColor" className="w-4 h-4" />
+                              </button>
+                              <span
+                                className={`text-[10px] sm:text-[11px] px-2 py-0.5 rounded-md shrink-0 ${getPosBadgeClass(
+                                  entry.partOfSpeech
+                                )}`}
+                              >
+                                {entryPosText}
+                              </span>
+                            </div>
+
+                            {fullTrMeaning && (
+                              <p
+                                className={`text-xs sm:text-sm leading-snug break-words min-w-0 text-left ${
+                                  isDark ? 'text-[#94a3b8]' : 'text-[#475569]'
+                                }`}
+                              >
+                                {fullTrMeaning}
+                              </p>
+                            )}
                           </div>
 
                           <div className="flex items-center gap-1.5 shrink-0">
@@ -3656,6 +3952,44 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
               </button>
             </div>
           )}
+
+          {/* Tier 2 (Offline General Dictionary) deduplicated continuation right below Tier 1 Prep Cards */}
+          {tier2EnMatches.length > 0 && (
+            <div className="pt-3 space-y-3">
+              <div
+                className={`flex items-center gap-3 pt-4 border-t ${
+                  isDark ? 'border-[#334155]' : 'border-[#e2e8f0]'
+                }`}
+              >
+                <span
+                  className={`inline-flex items-center gap-1.5 text-xs sm:text-sm font-bold ${
+                    isDark ? 'text-[#7dd3fc]' : 'text-[#0369a1]'
+                  }`}
+                >
+                  <BookOpen
+                    width={15}
+                    height={15}
+                    fill="none"
+                    stroke="currentColor"
+                    className="w-4 h-4 shrink-0"
+                  />
+                  <span>Çevrimdışı Sözlük ({tier2EnMatches.length})</span>
+                </span>
+                <div
+                  className={`flex-1 h-px ${
+                    isDark ? 'bg-[#334155]' : 'bg-[#e2e8f0]'
+                  }`}
+                />
+              </div>
+
+              {renderEnTrOfflineTable(
+                tier2EnMatches,
+                visibleOfflineBatchCount,
+                () => setVisibleOfflineBatchCount((prev) => prev + 30),
+                false
+              )}
+            </div>
+          )}
         </>
       ) : effectiveDirection === 'tr-en' ? (
         trToEnMatches.length === 0 ? (
@@ -3913,7 +4247,7 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
             )}
           </>
         )
-      ) : filteredWords.length === 0 ? (
+      ) : activeOfflineEnWords.length === 0 ? (
         searchQuery.trim().length >= 2 ? null : (
           <div className="bg-[#ffffff] dark:bg-[#1e293b] rounded-3xl p-8 text-center border border-[#e2e8f0] dark:border-[#334155] transition-colors">
             <BookOpen width={48} height={48} fill="none" stroke="#94a3b8" className="w-12 h-12 mx-auto mb-3" />
@@ -3939,263 +4273,12 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
           </div>
         )
       ) : (
-        <>
-          <div
-            className={`rounded-3xl border overflow-hidden shadow-xs transition-colors ${
-              isDark
-                ? 'bg-[#1e293b] border-[#334155]'
-                : 'bg-[#ffffff] border-[#e2e8f0]'
-            }`}
-          >
-            {/* 50/50 Table Column Header (EN -> TR) */}
-            <div
-              className={`grid grid-cols-2 border-b text-[11px] font-bold tracking-wide ${
-                isDark
-                  ? 'bg-[#0f172a] border-[#334155] text-[#94a3b8]'
-                  : 'bg-[#f8fafc] border-[#e2e8f0] text-[#64748b]'
-              }`}
-            >
-              <div
-                className={`py-2.5 pl-4 pr-3 sm:pl-5 sm:pr-4 border-r text-left ${
-                  isDark ? 'border-[#334155]' : 'border-[#e2e8f0]'
-                }`}
-              >
-                İngilizce
-              </div>
-              <div className="py-2.5 pl-3 pr-3 sm:pl-4 sm:pr-4 text-left">
-                Türkçe
-              </div>
-            </div>
-
-            {filteredWords.slice(0, visibleBatchCount).map((item, idx) => {
-              const isSpeakingWord = speakingId === `word-${item.id}`;
-              const isSpeakingEx = speakingId === `ex-${item.id}`;
-              const isHighlighted = highlightedWordId === item.id;
-              const canonicalFavId = item.isGeneralDict
-                ? `offline_${toEnglishLookupLower(item.word.trim())}`
-                : item.isOnlineDict
-                ? `online_${toEnglishLookupLower(item.word.trim())}`
-                : item.id;
-              const isFav = Boolean(
-                item.isFavorite ||
-                  favoriteIds?.has(item.id) ||
-                  favoriteIds?.has(canonicalFavId) ||
-                  resolvedFavoriteWordsLower.has(toEnglishLookupLower(item.word.trim()))
-              );
-              const fullPosText = item.posLabel || getPosTurkishLabel(item.partOfSpeech);
-              const compactPosText = fullPosText.split(/[,;/]/)[0].trim() || fullPosText;
-              const isRealOnlineExample = Boolean(
-                item.isOnlineDict &&
-                  item.enExample &&
-                  item.enExample.trim().length > 0 &&
-                  !item.enExample.includes('is used in English academic and general contexts')
-              );
-              // Rule 2: No duplicate expandable accordion for Tier-2 (isGeneralDict) rows lacking example/tip
-              const canExpandOnlineRow = Boolean(item.isOnlineDict && isRealOnlineExample);
-              const isExpanded = canExpandOnlineRow && expandedCardId === item.id;
-
-              const handleEnTrRowClick = () => {
-                if (canExpandOnlineRow) {
-                  setExpandedCardId(isExpanded ? null : item.id);
-                } else {
-                  setFocusedSelection({ mode: 'en-tr-single', entry: item });
-                  setHighlightedWordId(item.id);
-                  window.scrollTo({ top: 0, behavior: 'smooth' });
-                }
-              };
-
-              return (
-                <React.Fragment key={item.id}>
-                  <article
-                    id={`word-card-${item.id}`}
-                  className={`border-b last:border-b-0 transition-colors ${
-                    isDark ? 'border-[#334155]' : 'border-[#e2e8f0]'
-                  }`}
-                >
-                  {/* 50/50 Tier-2 Row: Left = English word + inline speaker + POS | Right = wide Turkish meaning + compact '+' only */}
-                  <div
-                    role="button"
-                    tabIndex={0}
-                    aria-expanded={canExpandOnlineRow ? isExpanded : undefined}
-                    onClick={handleEnTrRowClick}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        handleEnTrRowClick();
-                      }
-                    }}
-                    className={`grid grid-cols-2 items-stretch cursor-pointer select-none transition-colors ${
-                      isHighlighted
-                        ? isDark
-                          ? 'bg-[#064e3b]'
-                          : 'bg-[#ecfdf5]'
-                        : isExpanded
-                        ? isDark
-                          ? 'bg-[#0f172a]'
-                          : 'bg-[#f8fafc]'
-                        : isDark
-                        ? 'hover:bg-[#0f172a] active:bg-[#064e3b]'
-                        : 'hover:bg-[#f8fafc] active:bg-[#ecfdf5]'
-                    }`}
-                  >
-                    {/* Left Column (50%): English word + inline speaker button (stopPropagation) + POS badge */}
-                    <div
-                      className={`py-3.5 pl-4 pr-2.5 sm:pl-5 sm:pr-4 border-r text-left flex flex-wrap items-center content-center gap-x-1.5 gap-y-1 min-w-0 ${
-                        isDark ? 'border-[#334155]' : 'border-[#e2e8f0]'
-                      }`}
-                    >
-                      <h2
-                        className={`text-sm sm:text-base font-bold font-['Outfit'] tracking-tight break-words text-left ${
-                          isDark ? 'text-[#f8fafc]' : 'text-[#0f172a]'
-                        }`}
-                      >
-                        {item.word}
-                      </h2>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleSpeakEnglish(item.word, `word-${item.id}`);
-                        }}
-                        className={`p-1 rounded-lg transition-colors cursor-pointer shrink-0 ${
-                          isSpeakingWord
-                            ? isDark
-                              ? 'text-[#818cf8] bg-[#1e1b4b] animate-pulse'
-                              : 'text-[#4f46e5] bg-[#eef2ff] animate-pulse'
-                            : isDark
-                            ? 'text-[#94a3b8] hover:text-[#818cf8] hover:bg-[#1e293b]'
-                            : 'text-[#64748b] hover:text-[#4f46e5] hover:bg-[#eef2ff]'
-                        }`}
-                        title={`${item.word} telaffuzunu dinle`}
-                        aria-label={`İngilizce telaffuz: ${item.word}`}
-                      >
-                        <Volume2 width={14} height={14} fill="none" stroke="currentColor" className="w-3.5 h-3.5" />
-                      </button>
-                      <span
-                        className={`text-[10px] sm:text-[11px] font-semibold px-1.5 py-0.5 rounded-md shrink-0 leading-none ${getPosBadgeClass(
-                          item.partOfSpeech
-                        )}`}
-                      >
-                        {compactPosText}
-                      </span>
-                    </div>
-
-                    {/* Right Column (50%): Wide Turkish meaning + ONLY compact '+' Deftere Ekle button (no chevron on Tier 2) */}
-                    <div className="py-3.5 pl-3 pr-2.5 sm:pl-4 sm:pr-3.5 text-left flex items-center gap-2 min-w-0">
-                      <span
-                        className={`flex-1 min-w-0 text-sm sm:text-base font-medium leading-snug break-words text-left ${
-                          isDark ? 'text-[#e2e8f0]' : 'text-[#1e293b]'
-                        }`}
-                      >
-                        {item.trMeaning}
-                      </span>
-
-                      <div className="flex items-center gap-1 shrink-0">
-                        {renderReportFlagButton(
-                          {
-                            word: item.word,
-                            meaning: item.trMeaning || item.meaning || '',
-                            layer: getWordReportLayer(item),
-                          },
-                          'compact'
-                        )}
-                        {renderFavoriteHeartButton(isFav, () =>
-                          handleSaveToDefterim(canonicalFavId, item)
-                        )}
-
-                        {canExpandOnlineRow && (
-                          <span
-                            className={`p-0.5 rounded-md ${
-                              isDark ? 'text-[#94a3b8]' : 'text-[#64748b]'
-                            }`}
-                            aria-hidden="true"
-                          >
-                            {isExpanded ? (
-                              <ChevronUp width={16} height={16} fill="none" stroke="currentColor" className="w-4 h-4" />
-                            ) : (
-                              <ChevronDown width={16} height={16} fill="none" stroke="currentColor" className="w-4 h-4" />
-                            )}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Expandable Example Sentence Drawer (ONLY for Stage-3 Online results that have a real example) */}
-                  {isExpanded && canExpandOnlineRow && (
-                    <div
-                      data-swipe-lock="true"
-                      className={`px-4 py-3.5 sm:px-5 border-t space-y-2.5 animate-in fade-in duration-150 ${
-                        isDark
-                          ? 'bg-[#0f172a] border-[#334155]'
-                          : 'bg-[#f8fafc] border-[#e2e8f0]'
-                      }`}
-                    >
-                      <div
-                        className={`rounded-2xl p-3.5 sm:p-4 border space-y-1.5 ${
-                          isDark
-                            ? 'bg-[#1e293b] border-[#334155]'
-                            : 'bg-[#ffffff] border-[#e2e8f0]'
-                        }`}
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <p
-                            className={`text-sm font-semibold leading-relaxed ${
-                              isDark ? 'text-[#f8fafc]' : 'text-[#0f172a]'
-                            }`}
-                          >
-                            &ldquo;{item.enExample}&rdquo;
-                          </p>
-                          <button
-                            type="button"
-                            onClick={() => handleSpeakEnglish(item.enExample, `ex-${item.id}`)}
-                            className={`p-1.5 shrink-0 rounded-xl transition-colors cursor-pointer ${
-                              isSpeakingEx
-                                ? 'text-[#16a34a] animate-pulse'
-                                : isDark
-                                ? 'text-[#94a3b8] hover:text-[#34d399]'
-                                : 'text-[#475569] hover:text-[#16a34a]'
-                            }`}
-                            title="İngilizce örnek cümleyi dinle"
-                          >
-                            <Volume2 width={16} height={16} fill="none" stroke="currentColor" className="w-4 h-4" />
-                          </button>
-                        </div>
-                        {item.trExample && item.trExample.trim().length > 0 && (
-                          <p
-                            className={`text-xs sm:text-sm italic ${
-                              isDark ? 'text-[#94a3b8]' : 'text-[#475569]'
-                            }`}
-                          >
-                            &ldquo;{item.trExample}&rdquo;
-                          </p>
-                        )}
-                      </div>
-                    </div>
-                  )}
-                </article>
-                {idx === 0 && !isDropdownOpen && showHomographTrHint && renderHomographTrStrip('table')}
-                </React.Fragment>
-              );
-            })}
-          </div>
-
-          {filteredWords.length > visibleBatchCount && (
-            <div className="pt-2 pb-4 text-center">
-              <button
-                type="button"
-                onClick={() => setVisibleBatchCount((prev) => prev + 30)}
-                className={`w-full sm:w-auto px-8 py-3.5 rounded-2xl border text-sm font-bold shadow-xs hover:shadow-md transition-all cursor-pointer inline-flex items-center justify-center gap-2 ${
-                  isDark
-                    ? 'bg-[#1e293b] border-[#334155] text-[#34d399] hover:bg-[#334155]'
-                    : 'bg-[#ffffff] border-[#e2e8f0] text-[#16a34a] hover:bg-[#f8fafc]'
-                }`}
-              >
-                <span>Daha Fazla Kelime Göster</span>
-              </button>
-            </div>
-          )}
-        </>
+        renderEnTrOfflineTable(
+          activeOfflineEnWords,
+          visibleOfflineBatchCount,
+          () => setVisibleOfflineBatchCount((prev) => prev + 30),
+          true
+        )
       )}
       </>
       )}

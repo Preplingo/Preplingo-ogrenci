@@ -792,6 +792,88 @@ async function persistCleanedDictionary(bundle: PersistedDictBundle): Promise<vo
   await purgeLegacyRemoteCaches();
 }
 
+function isTrLeadingTrimChar(code: number): boolean {
+  return (
+    code <= 32 ||
+    code === 46 || // .
+    code === 44 || // ,
+    code === 59 || // ;
+    code === 58 || // :
+    code === 33 || // !
+    code === 63 || // ?
+    code === 34 || // "
+    code === 39 || // '
+    code === 47 || // /
+    code === 41 || // )
+    (code >= 48 && code <= 57) // 0-9
+  );
+}
+
+function isTrTrailingTrimChar(code: number): boolean {
+  return (
+    code <= 32 ||
+    code === 46 ||
+    code === 44 ||
+    code === 59 ||
+    code === 58 ||
+    code === 33 ||
+    code === 63 ||
+    code === 34 ||
+    code === 39 ||
+    code === 47
+  );
+}
+
+/**
+ * Fast zero-regex check: does rawLower (already .toLocaleLowerCase('tr-TR')) contain a piece
+ * separated by outside-parentheses ',' or ';' that exactly equals targetLower?
+ */
+export function hasExactOutsideParenTurkishPiece(rawLower: string, targetLower: string): boolean {
+  if (!rawLower || !targetLower || !rawLower.includes(targetLower)) return false;
+
+  let parenDepth = 0;
+  let piece = '';
+  let prevSpace = false;
+
+  const matchesTarget = (): boolean => {
+    let start = 0;
+    let end = piece.length;
+    while (start < end && isTrLeadingTrimChar(piece.charCodeAt(start))) start++;
+    while (end > start && isTrTrailingTrimChar(piece.charCodeAt(end - 1))) end--;
+    if (end - start !== targetLower.length) return false;
+    return piece.slice(start, end) === targetLower;
+  };
+
+  for (let i = 0; i < rawLower.length; i++) {
+    const ch = rawLower[i];
+    if (ch === '(') {
+      parenDepth++;
+      continue;
+    }
+    if (ch === ')') {
+      if (parenDepth > 0) parenDepth--;
+      continue;
+    }
+    if (parenDepth > 0) continue;
+
+    if (ch === ',' || ch === ';') {
+      if (piece.length >= targetLower.length && matchesTarget()) return true;
+      piece = '';
+      prevSpace = false;
+    } else if (ch <= ' ') {
+      if (!prevSpace && piece.length > 0) {
+        piece += ' ';
+        prevSpace = true;
+      }
+    } else {
+      piece += ch;
+      prevSpace = false;
+    }
+  }
+
+  return piece.length >= targetLower.length && matchesTarget();
+}
+
 // ---------------------------------------------------------------------------
 // External Offline Dictionary Singleton (Clean Deduplicated Roots, <2ms queries)
 // ---------------------------------------------------------------------------
@@ -1120,7 +1202,7 @@ class ExternalOfflineDictionary {
    */
   public findExact(word: string): WordEntry | null {
     if (!word) return null;
-    const lower = word.trim().toLowerCase();
+    const lower = word.trim().toLocaleLowerCase('en-US');
     if (!lower || PREP_WORDS_LOWER_SET.has(lower)) return null;
 
     if (!this.map) {
@@ -1355,6 +1437,38 @@ class ExternalOfflineDictionary {
       if (excludeWordsSet && excludeWordsSet.has(entry.wLower)) continue;
       if (entry.wLower.startsWith(lowerQuery) || entry.wNorm.startsWith(normQuery)) {
         return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Fast O(bucket) existence check: does ANY split Turkish sense (or outside-parentheses ','/';' piece)
+   * exactly equal the query (tr-TR)? Only runs for queries with length >= 2 and stops on first hit.
+   */
+  public hasTrSenseExactMatch(query: string, excludeWordsSet?: Set<string>): boolean {
+    const trimmed = (query || '').trim();
+    if (trimmed.length < 2 || !this.map) return false;
+
+    const trQueryLower = toTurkishLower(trimmed);
+    const firstChar = trQueryLower.charAt(0);
+    if (!firstChar) return false;
+
+    const senseBucket = this.byTrSenseFirstChar.get(firstChar) || [];
+    for (let i = 0; i < senseBucket.length; i++) {
+      const entry = senseBucket[i];
+      if (PREP_WORDS_LOWER_SET.has(entry.wLower)) continue;
+      if (excludeWordsSet && excludeWordsSet.has(entry.wLower)) continue;
+      if (entry.tLower.includes('(')) {
+        if (hasExactOutsideParenTurkishPiece(entry.tLower, trQueryLower)) {
+          return true;
+        }
+      } else {
+        for (let s = 0; s < entry.trSenses.length; s++) {
+          if (entry.trSenses[s].lower === trQueryLower) {
+            return true;
+          }
+        }
       }
     }
     return false;
@@ -1628,6 +1742,10 @@ export function searchGeneralDictionaryTrToEn(
 
 export function hasGeneralDictEnPrefix(query: string, excludeWordsSet?: Set<string>): boolean {
   return generalDictionary.hasEnPrefixMatch(query, excludeWordsSet);
+}
+
+export function hasGeneralDictTrExact(query: string, excludeWordsSet?: Set<string>): boolean {
+  return generalDictionary.hasTrSenseExactMatch(query, excludeWordsSet);
 }
 
 export function hasGeneralDictTrPrefix(query: string, excludeWordsSet?: Set<string>): boolean {

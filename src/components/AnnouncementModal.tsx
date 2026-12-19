@@ -1,8 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Megaphone } from 'lucide-react';
+const ANNOUNCEMENT_URL = 'https://raw.githubusercontent.com/Preplingo/Preplingo-ogrenci/refs/heads/main/public/duyuru.json';
 
-const ANNOUNCEMENT_URL =
-  'https://raw.githubusercontent.com/Preplingo/AKTIF-OGRENCI-DEPO/main/public/duyuru.json';
 const STORAGE_KEY = 'preplingo_dismissed_announcement_id';
 
 interface AnnouncementData {
