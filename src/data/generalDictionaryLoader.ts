@@ -6,6 +6,7 @@ import {
   splitNormalizedTokens,
   matchesWordStartOrBoundary,
   toTurkishLower,
+  toEnglishLower,
   toEnglishLookupLower,
   splitTurkishSenses,
   evaluateTurkishSenseMatch,
@@ -56,7 +57,7 @@ let cachedDictionaryPatchPromise: Promise<DictionaryPatchData> | null = null;
  * Exact lowercase patch key that preserves punctuation such as trailing hyphens (e.g. "eigen-").
  */
 function normalizePatchWordKey(word: string): string {
-  return (word || '').trim().toLocaleLowerCase('en-US');
+  return toEnglishLower((word || '').trim());
 }
 
 function sanitizeSheetPatchRows(rawList: unknown): SheetPatchRow[] {
@@ -1490,7 +1491,7 @@ class ExternalOfflineDictionary {
    */
   public findExact(word: string): WordEntry | null {
     if (!word) return null;
-    const lower = word.trim().toLocaleLowerCase('en-US');
+    const lower = toEnglishLower(word.trim());
     if (!lower || PREP_WORDS_LOWER_SET.has(lower)) return null;
 
     if (!this.map) {
@@ -1516,7 +1517,7 @@ class ExternalOfflineDictionary {
       return [];
     }
 
-    const lowerQuery = trimmed.toLowerCase();
+    const lowerQuery = toEnglishLower(trimmed);
     const normQuery = normalizeForSearch(trimmed);
     if (!normQuery) return [];
     const queryTokens = splitNormalizedTokens(normQuery);
@@ -1630,7 +1631,7 @@ class ExternalOfflineDictionary {
       return { exact: null, enStarts: [], trStarts: [] };
     }
 
-    const lowerQuery = trimmed.toLowerCase();
+    const lowerQuery = toEnglishLower(trimmed);
     const normQuery = normalizeForSearch(trimmed);
     if (!normQuery) return { exact: null, enStarts: [], trStarts: [] };
 
@@ -1713,9 +1714,9 @@ class ExternalOfflineDictionary {
     const trimmed = (query || '').trim();
     if (!trimmed || !this.map) return false;
 
-    const lowerQuery = toEnglishLookupLower(trimmed);
+    const lowerQuery = toEnglishLower(trimmed);
     const normQuery = normalizeForSearch(trimmed);
-    const firstChar = normQuery.charAt(0);
+    const firstChar = lowerQuery.charAt(0) || normQuery.charAt(0);
     if (!firstChar) return false;
 
     const enBucket = this.byEnFirstChar.get(firstChar) || [];
@@ -1804,11 +1805,11 @@ class ExternalOfflineDictionary {
       return [];
     }
 
-    const lowerQuery = toEnglishLookupLower(trimmed);
+    const lowerQuery = toEnglishLower(trimmed);
     const normQuery = normalizeForSearch(trimmed);
     if (!normQuery) return [];
     const queryTokens = splitNormalizedTokens(normQuery);
-    const firstChar = normQuery.charAt(0);
+    const firstChar = lowerQuery.charAt(0) || normQuery.charAt(0);
 
     const exactMatches: WordEntry[] = [];
     const prefixMatches: IndexedOfflineWord[] = [];

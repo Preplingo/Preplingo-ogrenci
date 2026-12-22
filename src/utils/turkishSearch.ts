@@ -40,6 +40,7 @@ export interface TrToEnGroup {
 }
 
 const TURKISH_SPECIFIC_CHAR_REGEX = /[çğıİöşüÇĞÖŞÜ]/;
+const STRICT_TURKISH_CHAR_REGEX = /[çğıöşüÇĞÖŞÜ]/;
 const CLEAN_SINGLE_EN_WORD_REGEX = /^[a-z]+$/;
 
 /**
@@ -63,12 +64,25 @@ export function normalizeTrGroupKey(text: string): string {
 }
 
 /**
- * English headword lookup lowercasing built on tr-TR locale lowercasing
- * while mapping dotted/dotless 'ı' back to ASCII 'i' so capitalized English 'I' matches cleanly.
+ * English-safe lowercase conversion handling Turkish mobile auto-capitalized
+ * dotted 'İ' (\u0130), decomposed 'I\u0307', and plain 'I' -> ASCII 'i'.
+ */
+export function toEnglishLower(text: string): string {
+  if (!text) return '';
+  return text
+    .replace(/\u0130/g, 'i')
+    .replace(/I/g, 'i')
+    .toLocaleLowerCase('en-US')
+    .replace(/\u0307/g, '');
+}
+
+/**
+ * English headword lookup lowercasing built on toEnglishLower
+ * while also folding lowercase dotless 'ı' back to ASCII 'i'.
  */
 export function toEnglishLookupLower(text: string): string {
   if (!text) return '';
-  return text.toLocaleLowerCase('tr-TR').replace(/ı/g, 'i');
+  return toEnglishLower(text).replace(/ı/g, 'i');
 }
 
 /**
@@ -77,6 +91,15 @@ export function toEnglishLookupLower(text: string): string {
 export function hasTurkishSpecificChar(text: string): boolean {
   if (!text) return false;
   return TURKISH_SPECIFIC_CHAR_REGEX.test(text);
+}
+
+/**
+ * Returns true if the input contains unambiguous Turkish-specific characters
+ * excluding capital dotted 'İ' (which Turkish mobile keyboards auto-capitalize on English words).
+ */
+export function hasStrictTurkishChar(text: string): boolean {
+  if (!text) return false;
+  return STRICT_TURKISH_CHAR_REGEX.test(text);
 }
 
 /**

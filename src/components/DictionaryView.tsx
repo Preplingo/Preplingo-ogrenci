@@ -26,8 +26,10 @@ import {
   splitNormalizedTokens,
   matchesWordStartOrBoundary,
   toTurkishLower,
+  toEnglishLower,
   toEnglishLookupLower,
   hasTurkishSpecificChar,
+  hasStrictTurkishChar,
   evaluateTurkishSenseMatch,
   groupAndSortTrToEnMatches,
   SearchDirection,
@@ -792,7 +794,7 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
     for (let i = 0; i < words.length; i++) {
       const entry = words[i];
       if (entry.isGeneralDict || entry.isOnlineDict) continue;
-      const lower = entry.word.trim().toLocaleLowerCase('en-US');
+      const lower = toEnglishLower(entry.word.trim());
       if (lower) set.add(lower);
     }
     return set;
@@ -819,14 +821,16 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
     const trimmed = searchQuery.trim();
     if (!trimmed) return 'en-tr';
 
-    // (1) Turkish-specific characters immediately switch to TR->EN
-    if (hasTurkishSpecificChar(trimmed)) {
+    // (1) Unambiguous Turkish-specific characters (ç, ğ, ı, ö, ş, ü, Ç, Ğ, Ö, Ş, Ü) immediately switch to TR->EN.
+    // Capital dotted 'İ' alone is allowed through English checks first because Turkish mobile keyboards auto-capitalize
+    // the first letter of English words like "İndigenous".
+    if (hasStrictTurkishChar(trimmed)) {
       return 'tr-en';
     }
 
-    const enLower = trimmed.toLocaleLowerCase('en-US');
+    const enLower = toEnglishLower(trimmed);
     const normQuery = normalizeForSearch(trimmed);
-    const trLower = trimmed.toLocaleLowerCase('tr-TR');
+    const trLower = toTurkishLower(trimmed);
 
     // (2a) Homograph exact match -> EN->TR (warning strip stays active)
     if (EN_TR_HOMOGRAPHS.has(trLower)) {
@@ -842,7 +846,7 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
       if (entry.isGeneralDict || entry.isOnlineDict) continue;
       const idx = getWordSearchIndex(entry);
       if (
-        entry.word.trim().toLocaleLowerCase('en-US') === enLower ||
+        toEnglishLower(entry.word.trim()) === enLower ||
         (normQuery && idx.wordNorm === normQuery)
       ) {
         return 'en-tr';
@@ -886,7 +890,7 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
       if (entry.isGeneralDict || entry.isOnlineDict) continue;
       const idx = getWordSearchIndex(entry);
       if (
-        entry.word.trim().toLocaleLowerCase('en-US').startsWith(enLower) ||
+        toEnglishLower(entry.word.trim()).startsWith(enLower) ||
         (normQuery && idx.wordNorm.startsWith(normQuery))
       ) {
         return 'en-tr';
@@ -915,7 +919,7 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
       return 'tr-en';
     }
 
-    return 'en-tr';
+    return hasTurkishSpecificChar(trimmed) ? 'tr-en' : 'en-tr';
   }, [searchQuery, words, tier1EnLowerSet, isGeneralDictLoaded, generalDictVersion]);
 
   const effectiveDirection: SearchDirection = manualDirection ?? autoDirection;
@@ -1273,7 +1277,7 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
     }
 
     // EN->TR mode: STEP 1 -> Scan Tier 1 (Prep Cards)
-    const queryEnLower = rawTrimmed.toLocaleLowerCase('en-US');
+    const queryEnLower = toEnglishLower(rawTrimmed);
     const normQuery = normalizeForSearch(rawTrimmed);
     if (!normQuery) return [];
 
@@ -1283,7 +1287,7 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
     for (let i = 0; i < words.length; i++) {
       const item = words[i];
       if (item.isGeneralDict || item.isOnlineDict) continue;
-      const itemEnLower = item.word.trim().toLocaleLowerCase('en-US');
+      const itemEnLower = toEnglishLower(item.word.trim());
       const index = getWordSearchIndex(item);
       if (itemEnLower === queryEnLower || index.wordNorm === normQuery) {
         prepExact.push(item);
@@ -1307,7 +1311,7 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
     const pushUnique = (list: WordEntry[], skipTier1Duplicates = false) => {
       for (let i = 0; i < list.length && ordered.length < MAX_SUGGESTIONS; i++) {
         const item = list[i];
-        const enKey = item.word.trim().toLocaleLowerCase('en-US');
+        const enKey = toEnglishLower(item.word.trim());
         if (!enKey || seen.has(enKey)) continue;
         if (skipTier1Duplicates && tier1EnLowerSet.has(enKey)) continue;
         seen.add(enKey);
@@ -1345,7 +1349,7 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
         tier1EnLowerSet
       );
       const offlineExact = offlineEnList.filter(
-        (item) => item.word.trim().toLocaleLowerCase('en-US') === queryEnLower
+        (item) => toEnglishLower(item.word.trim()) === queryEnLower
       );
       pushUnique(offlineExact, true);
       pushUnique(offlineEnList, true);
@@ -1799,7 +1803,7 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
       return { tier1EnMatches: [] as WordEntry[], tier2EnMatches: [] as WordEntry[] };
     }
 
-    const queryEnLower = trimmedQuery.toLocaleLowerCase('en-US');
+    const queryEnLower = toEnglishLower(trimmedQuery);
     const normQuery = normalizeForSearch(trimmedQuery);
     const queryTokens = splitNormalizedTokens(normQuery);
 
@@ -1852,7 +1856,7 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
         dedupedTier1.some((item) => {
           const idx = getWordSearchIndex(item);
           return (
-            item.word.trim().toLocaleLowerCase('en-US') === queryEnLower ||
+            toEnglishLower(item.word.trim()) === queryEnLower ||
             idx.wordNorm === normQuery
           );
         });
@@ -1865,7 +1869,7 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
           rescuedExact = null;
         }
         if (rescuedExact) {
-          const rescuedKey = rescuedExact.word.trim().toLocaleLowerCase('en-US');
+          const rescuedKey = toEnglishLower(rescuedExact.word.trim());
           if (
             rescuedKey &&
             !tier1EnLowerSet.has(rescuedKey) &&
@@ -1887,7 +1891,7 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
       for (let i = 0; i < rawOffline.length; i++) {
         const item = rawOffline[i];
         if (!matchesPartOfSpeechFilter(item, posFilter)) continue;
-        const enKey = item.word.trim().toLocaleLowerCase('en-US');
+        const enKey = toEnglishLower(item.word.trim());
         if (!enKey || tier1EnLowerSet.has(enKey) || enKey === rescuedExactKey || seenTier2.has(enKey)) {
           continue;
         }
@@ -2509,6 +2513,9 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
               ref={inputRef}
               type="text"
               enterKeyHint="search"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
               value={searchQuery}
               onChange={(e) => {
                 const nextVal = e.target.value;
@@ -2586,7 +2593,6 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
                   : 'pr-[132px] sm:pr-[140px]'
               }`}
               autoComplete="off"
-              spellCheck="false"
             />
             <div className="absolute right-1.5 inset-y-0 flex items-center gap-1.5">
               {(!searchQuery || isSearchListening) ? (
