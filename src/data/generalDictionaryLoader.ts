@@ -1012,9 +1012,9 @@ class ExternalOfflineDictionary {
     }
 
     const combinedData: CompactGeneralWord[] = [
+      ...patch.add,
       ...ExternalOfflineDictionary.SUPPLEMENTAL_GENERAL_WORDS,
       ...cleanedData,
-      ...patch.add,
     ];
 
     let chunkStart = typeof performance !== 'undefined' ? performance.now() : 0;
