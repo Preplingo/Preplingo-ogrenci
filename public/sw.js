@@ -1,4 +1,4 @@
-const CACHE_NAME = 'preplingo-v17';
+const CACHE_NAME = 'preplingo-v18';
 const PERSISTENT_CACHES = new Set([CACHE_NAME, 'sozluk_clean_v2']);
 
 const CORE_SHELL_ASSETS = [
@@ -113,6 +113,11 @@ function isCacheableRequest(request, url) {
   // Never cache external online dictionary APIs; fail gracefully when offline
   if (BYPASS_HOSTS.has(url.hostname)) return false;
 
+  // Bypass /.well-known/ (e.g. assetlinks.json) directly to network without SW caching
+  if (url.pathname.startsWith('/.well-known/')) {
+    return false;
+  }
+
   // Never cache Vite dev server modules or HMR endpoints (prevents stale UI/logic in preview)
   if (
     url.pathname === '/__vite_ping' ||
@@ -143,6 +148,10 @@ function isExternalOfflineDictRequest(url) {
   return url.origin === self.location.origin && url.pathname === '/sozluk.json';
 }
 
+function isDictionaryPatchRequest(url) {
+  return url.origin === self.location.origin && url.pathname === '/sozluk-yama.json';
+}
+
 self.addEventListener('fetch', (event) => {
   const { request } = event;
   let url;
@@ -155,6 +164,34 @@ self.addEventListener('fetch', (event) => {
 
   // Bypass external online dictionary API calls and non-cacheable requests
   if (!isCacheableRequest(request, url)) {
+    return;
+  }
+
+  // Network-First (with Cache Fallback) for /sozluk-yama.json so patch updates never stick to stale cache
+  if (isDictionaryPatchRequest(url)) {
+    event.respondWith(
+      (async () => {
+        const cache = await caches.open(CACHE_NAME);
+        let networkResponse = null;
+        try {
+          networkResponse = await fetch(request, { cache: 'no-store' });
+          if (networkResponse && networkResponse.status === 200) {
+            await cache.put(request, networkResponse.clone());
+            return networkResponse;
+          }
+        } catch {
+          // Offline or network error -> fall through to cached /sozluk-yama.json
+        }
+        const cachedPatch = await cache.match(request, { ignoreSearch: true });
+        if (cachedPatch) return cachedPatch;
+        if (networkResponse) return networkResponse;
+        return new Response('Çevrimdışı içerik bulunamadı.', {
+          status: 503,
+          statusText: 'Service Unavailable',
+          headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+        });
+      })()
+    );
     return;
   }
 
