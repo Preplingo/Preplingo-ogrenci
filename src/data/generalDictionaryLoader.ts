@@ -21,10 +21,73 @@ export const REMOTE_DICT_CACHE_NAME = 'sozluk_clean_v3';
 const LEGACY_REMOTE_DICT_CACHE_NAMES = ['preplingo-remote-dict-v1', 'sozluk_clean_v2'];
 
 const LOCAL_FALLBACK_SOZLUK_URL = '/sozluk.json';
+const LOCAL_SOZLUK_YAMA_URL = '/sozluk-yama.json';
 const IDB_NAME = 'preplingo_offline_dict_db';
 const IDB_STORE = 'dictionaries';
 const IDB_KEY = 'sozluk_clean_v3';
 const LEGACY_IDB_KEYS = ['github_sozluk_v1', 'sozluk_clean_v2'];
+
+interface DictionaryPatchUpdateItem {
+  w: string;
+  t: string;
+  p?: string;
+}
+
+interface DictionaryPatchData {
+  hide: string[];
+  update: DictionaryPatchUpdateItem[];
+  add: CompactGeneralWord[];
+}
+
+let cachedDictionaryPatchPromise: Promise<DictionaryPatchData> | null = null;
+
+/**
+ * Exact lowercase patch key that preserves punctuation such as trailing hyphens (e.g. "eigen-").
+ */
+function normalizePatchWordKey(word: string): string {
+  return (word || '').trim().toLocaleLowerCase('en-US');
+}
+
+function fetchDictionaryPatch(): Promise<DictionaryPatchData> {
+  if (cachedDictionaryPatchPromise) return cachedDictionaryPatchPromise;
+  cachedDictionaryPatchPromise = (async () => {
+    try {
+      const response = await fetch(LOCAL_SOZLUK_YAMA_URL, { cache: 'no-cache' });
+      if (!response.ok) {
+        return { hide: [], update: [], add: [] };
+      }
+      const parsed = await response.json();
+      if (!parsed || typeof parsed !== 'object') {
+        return { hide: [], update: [], add: [] };
+      }
+      const hide = Array.isArray(parsed.hide)
+        ? parsed.hide.filter((x: unknown): x is string => typeof x === 'string' && x.trim().length > 0)
+        : [];
+      const update = Array.isArray(parsed.update)
+        ? parsed.update.filter(
+            (x: unknown): x is DictionaryPatchUpdateItem =>
+              Boolean(x) &&
+              typeof x === 'object' &&
+              typeof (x as DictionaryPatchUpdateItem).w === 'string' &&
+              typeof (x as DictionaryPatchUpdateItem).t === 'string'
+          )
+        : [];
+      const add = Array.isArray(parsed.add)
+        ? parsed.add.filter(
+            (x: unknown): x is CompactGeneralWord =>
+              Boolean(x) &&
+              typeof x === 'object' &&
+              typeof (x as CompactGeneralWord).w === 'string' &&
+              typeof (x as CompactGeneralWord).t === 'string'
+          )
+        : [];
+      return { hide, update, add };
+    } catch {
+      return { hide: [], update: [], add: [] };
+    }
+  })();
+  return cachedDictionaryPatchPromise;
+}
 
 export interface SecondaryPosMeaning {
   pos: PartOfSpeech;
@@ -931,9 +994,27 @@ class ExternalOfflineDictionary {
     const nextByTr = new Map<string, IndexedOfflineWord[]>();
     const nextByTrSense = new Map<string, IndexedOfflineWord[]>();
 
+    // Load local /sozluk-yama.json patch once and apply hide/update/add deterministically
+    const patch = await fetchDictionaryPatch();
+    const hiddenPatchKeys = new Set<string>();
+    for (let i = 0; i < patch.hide.length; i++) {
+      const key = normalizePatchWordKey(patch.hide[i]);
+      if (key) hiddenPatchKeys.add(key);
+    }
+
+    const updatePatchMap = new Map<string, DictionaryPatchUpdateItem>();
+    for (let i = 0; i < patch.update.length; i++) {
+      const upd = patch.update[i];
+      const key = normalizePatchWordKey(upd.w);
+      if (key && upd.t.trim()) {
+        updatePatchMap.set(key, upd);
+      }
+    }
+
     const combinedData: CompactGeneralWord[] = [
       ...ExternalOfflineDictionary.SUPPLEMENTAL_GENERAL_WORDS,
       ...cleanedData,
+      ...patch.add,
     ];
 
     let chunkStart = typeof performance !== 'undefined' ? performance.now() : 0;
@@ -951,17 +1032,25 @@ class ExternalOfflineDictionary {
       if (!item || typeof item.w !== 'string' || typeof item.t !== 'string') continue;
 
       const w = item.w.trim();
-      const t = item.t.trim();
-      if (!w || !t) continue;
+      if (!w) continue;
+
+      // Exact patch key preserves trailing hyphens (e.g. "eigen-")
+      const patchKey = normalizePatchWordKey(w);
+      if (hiddenPatchKeys.has(patchKey)) continue;
+
+      const patchOverride = updatePatchMap.get(patchKey);
+      const t = (patchOverride ? patchOverride.t : item.t).trim();
+      const rawP = patchOverride && patchOverride.p ? patchOverride.p : item.p;
+      if (!t) continue;
 
       const wLower = toEnglishLookupLower(w);
 
-      // Strict zero-collision shield: never import any word already in the 2,575 Prep Cards Set
-      if (PREP_WORDS_LOWER_SET.has(wLower)) continue;
+      // Strict zero-collision shield: never import any word already in the Prep Cards Set
+      if (PREP_WORDS_LOWER_SET.has(wLower) || PREP_WORDS_LOWER_SET.has(patchKey)) continue;
       if (nextMap.has(wLower)) continue;
 
-      const pos = mapRawPosToPartOfSpeech(item.p);
-      const pLabel = getDefaultTurkishPosLabel(pos, item.p);
+      const pos = mapRawPosToPartOfSpeech(rawP);
+      const pLabel = getDefaultTurkishPosLabel(pos, rawP);
       const wNorm = fastNormalizeEnglish(wLower);
       const tLower = toTurkishLower(t);
       const tNorm = normalizeForSearch(t);
@@ -1022,6 +1111,7 @@ class ExternalOfflineDictionary {
     const nextPrepExtras = new Map<string, SecondaryPosMeaning[]>();
     if (prepExtras) {
       for (const [key, list] of Object.entries(prepExtras)) {
+        if (hiddenPatchKeys.has(normalizePatchWordKey(key))) continue;
         if (Array.isArray(list) && list.length > 0) {
           nextPrepExtras.set(toEnglishLookupLower(key.trim()), list);
         }
@@ -1615,7 +1705,7 @@ class ExternalOfflineDictionary {
     const primaryMatches: TrToEnMatch[] = [];
     const seenPairs = new Set<string>();
 
-    // Tier 1 & Tier 2 via exact Turkish-lowercase sense first-character bucket (<2ms)
+    // Tier 1 (exact) & Tier 2 (startsWith) via exact Turkish-lowercase sense first-character bucket (<2ms)
     const senseBucket = this.byTrSenseFirstChar.get(firstChar) || [];
     for (let i = 0; i < senseBucket.length; i++) {
       const indexed = senseBucket[i];
@@ -1632,7 +1722,7 @@ class ExternalOfflineDictionary {
         if (seenPairs.has(pairKey)) continue;
 
         const matchEval = evaluateTurkishSenseMatch(sense, trQueryLower);
-        if (!matchEval || matchEval.tier === 3) continue;
+        if (!matchEval || matchEval.tier > 2) continue;
 
         seenPairs.add(pairKey);
         if (!wordEntry) wordEntry = createGeneralWordEntry(indexed);
@@ -1649,10 +1739,50 @@ class ExternalOfflineDictionary {
       }
     }
 
-    const secondaryMatches: TrToEnMatch[] = [];
+    // Tier 3 (tokenStart): ALWAYS collect even when direct (exact/startsWith) rows are filled,
+    // so multi-word senses (e.g. "not defteri" for "defter", "-e özgü" for "özgü") are never dropped.
+    const tokenStartMatches: TrToEnMatch[] = [];
+    const tokenStartCap = Math.min(maxResults, 120);
+    for (let i = 0; i < this.entries.length; i++) {
+      const indexed = this.entries[i];
+      if (PREP_WORDS_LOWER_SET.has(indexed.wLower)) continue;
+      if (excludeWordsSet && excludeWordsSet.has(indexed.wLower)) continue;
+      if (!indexed.tLower.includes(trQueryLower)) continue;
 
-    // Tier 3 (secondary word in sense starts with query): ONLY if Tier 1 + Tier 2 combined < 5
-    if (existingPrimaryCount + primaryMatches.length < 5) {
+      let wordEntry: WordEntry | null = null;
+      const totalSenses = indexed.trSenses.length;
+      for (let s = 0; s < totalSenses; s++) {
+        const sense = indexed.trSenses[s];
+        const pairKey = `${sense.lower}::${indexed.wLower}`;
+        if (seenPairs.has(pairKey)) continue;
+
+        const matchEval = evaluateTurkishSenseMatch(sense, trQueryLower);
+        if (!matchEval || matchEval.tier !== 3) continue;
+
+        seenPairs.add(pairKey);
+        if (!wordEntry) wordEntry = createGeneralWordEntry(indexed);
+        tokenStartMatches.push({
+          rowKey: `tr_${indexed.wLower}_${s}`,
+          entry: wordEntry,
+          matchedSense: sense.raw,
+          matchedSenseLower: sense.lower,
+          tier: 3,
+          isExactFirstWord: false,
+          senseIndex: s,
+          totalSenses,
+        });
+        if (tokenStartMatches.length >= tokenStartCap) break;
+      }
+      if (tokenStartMatches.length >= tokenStartCap) break;
+    }
+
+    // Tier 4 (substring): STRICT fallback only when direct + tokenStart produced zero matches (length >= 3)
+    const substringMatches: TrToEnMatch[] = [];
+    if (
+      existingPrimaryCount + primaryMatches.length + tokenStartMatches.length === 0 &&
+      trQueryLower.length >= 3
+    ) {
+      const substringCap = Math.min(maxResults, 60);
       for (let i = 0; i < this.entries.length; i++) {
         const indexed = this.entries[i];
         if (PREP_WORDS_LOWER_SET.has(indexed.wLower)) continue;
@@ -1667,41 +1797,55 @@ class ExternalOfflineDictionary {
           if (seenPairs.has(pairKey)) continue;
 
           const matchEval = evaluateTurkishSenseMatch(sense, trQueryLower);
-          if (!matchEval || matchEval.tier !== 3) continue;
+          if (!matchEval || matchEval.tier !== 4) continue;
 
           seenPairs.add(pairKey);
           if (!wordEntry) wordEntry = createGeneralWordEntry(indexed);
-          secondaryMatches.push({
+          substringMatches.push({
             rowKey: `tr_${indexed.wLower}_${s}`,
             entry: wordEntry,
             matchedSense: sense.raw,
             matchedSenseLower: sense.lower,
-            tier: 3,
+            tier: 4,
             isExactFirstWord: false,
             senseIndex: s,
             totalSenses,
           });
-          if (secondaryMatches.length >= maxResults) break;
+          if (substringMatches.length >= substringCap) break;
         }
-        if (secondaryMatches.length >= maxResults) break;
+        if (substringMatches.length >= substringCap) break;
       }
     }
 
-    const sortedAll = sortTrToEnMatches([...primaryMatches, ...secondaryMatches]);
-    if (sortedAll.length <= maxResults) {
-      return sortedAll;
+    const sortedPrimary = sortTrToEnMatches(primaryMatches);
+    const sortedTokenStart = sortTrToEnMatches(tokenStartMatches);
+    const sortedFallback = sortTrToEnMatches(substringMatches);
+
+    if (sortedPrimary.length + sortedTokenStart.length === 0) {
+      return sortedFallback.slice(0, maxResults);
     }
 
-    // Cap collected matches at maxResults while limiting any single sense to 16 Tier-2 equivalents
-    // so one broad sense never starves subsequent startsWith Turkish headings.
+    // Reserve headroom for tokenStart matches even when direct startsWith rows are numerous
+    const tokenStartBudget = Math.min(sortedTokenStart.length, Math.min(80, Math.floor(maxResults / 3)));
+    const primaryBudget = Math.max(0, maxResults - tokenStartBudget);
+
     const limited: TrToEnMatch[] = [];
     const perSenseCount = new Map<string, number>();
-    for (let i = 0; i < sortedAll.length && limited.length < maxResults; i++) {
-      const m = sortedAll[i];
-      const current = perSenseCount.get(m.matchedSenseLower) || 0;
-      if (current >= 16) continue;
-      perSenseCount.set(m.matchedSenseLower, current + 1);
-      limited.push(m);
+
+    const appendWithPerSenseCap = (list: TrToEnMatch[], targetLimit: number) => {
+      for (let i = 0; i < list.length && limited.length < targetLimit; i++) {
+        const m = list[i];
+        const current = perSenseCount.get(m.matchedSenseLower) || 0;
+        if (current >= 16) continue;
+        perSenseCount.set(m.matchedSenseLower, current + 1);
+        limited.push(m);
+      }
+    };
+
+    appendWithPerSenseCap(sortedPrimary, primaryBudget);
+    appendWithPerSenseCap(sortedTokenStart, maxResults);
+    if (limited.length < maxResults && sortedPrimary.length > primaryBudget) {
+      appendWithPerSenseCap(sortedPrimary.slice(primaryBudget), maxResults);
     }
     return limited;
   }

@@ -1,0 +1,35 @@
+{
+  "hide": [
+    "tardo",
+    "tanto",
+    "headcheese",
+    "eigen-"
+  ],
+  "update": [
+    {
+      "w": "checkout",
+      "t": "Otel vs'den çıkış yapma, ödeme noktası"
+    },
+    {
+      "w": "notebook",
+      "t": "not defteri, defter"
+    }
+  ],
+  "add": [
+    {
+      "w": "peculiar (to)",
+      "p": "Sıfat",
+      "t": "-e özgü / has / ait"
+    },
+    {
+      "w": "particular (to)",
+      "p": "Sıfat",
+      "t": "-e özgü / has / ait"
+    },
+    {
+      "w": "special (to)",
+      "p": "Sıfat",
+      "t": "-e özgü / has / ait"
+    }
+  ]
+}

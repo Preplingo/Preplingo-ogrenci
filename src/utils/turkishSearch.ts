@@ -8,12 +8,14 @@ export interface TurkishSenseItem {
   tokens: string[];
 }
 
+export type TurkishMatchKind = 'exact' | 'startsWith' | 'tokenStart' | 'substring';
+
 export interface TrToEnMatch {
   rowKey: string;
   entry: WordEntry;
   matchedSense: string;
   matchedSenseLower: string;
-  tier: 1 | 2 | 3;
+  tier: 1 | 2 | 3 | 4;
   isExactFirstWord: boolean;
   /** Position of this sense in entry.trMeaning (0 = primary/first meaning, 1+ = secondary meaning) */
   senseIndex?: number;
@@ -25,7 +27,7 @@ export interface TrToEnGroup {
   rowKey: string;
   matchedSense: string;
   matchedSenseLower: string;
-  tier: 1 | 2 | 3;
+  tier: 1 | 2 | 3 | 4;
   isExactFirstWord: boolean;
   /** True when at least one English equivalent comes from the 2,500+ core/academic word pool */
   hasCoreWord: boolean;
@@ -108,34 +110,40 @@ export function splitTurkishSenses(rawMeaning: string): TurkishSenseItem[] {
 
 /**
  * Evaluates a single Turkish sense against a Turkish-lowercased query:
- *  - Tier 1: Exact full sense match (e.g. "çeki" === "çeki")
- *  - Tier 2: Direct sense start match (e.g. "çeki demiri", "çekiç", "çekici", "çekirdek")
- *  - Tier 3: Secondary word inside the sense starts with query (e.g. "el çeki")
+ *  - Tier 1 (exact): Exact full sense match (e.g. "defter" === "defter")
+ *  - Tier 2 (startsWith): Direct sense start match (e.g. "defterdar", "çeki demiri")
+ *  - Tier 3 (tokenStart): A word token inside the sense starts with query (e.g. "not defteri" for "defter", "-e özgü" for "özgü")
+ *  - Tier 4 (substring): Fallback mid-word substring match (only when query length >= 3)
  */
 export function evaluateTurkishSenseMatch(
   sense: TurkishSenseItem,
   trQueryLower: string
-): { tier: 1 | 2 | 3; isExactFirstWord: boolean } | null {
+): { tier: 1 | 2 | 3 | 4; kind: TurkishMatchKind; isExactFirstWord: boolean } | null {
   if (!trQueryLower || !sense.lower) return null;
 
   if (sense.lower === trQueryLower) {
-    return { tier: 1, isExactFirstWord: true };
+    return { tier: 1, kind: 'exact', isExactFirstWord: true };
   }
 
   if (sense.lower.startsWith(trQueryLower)) {
     const isExactFirstWord =
       sense.lower.startsWith(`${trQueryLower} `) ||
       (sense.tokens.length > 0 && sense.tokens[0] === trQueryLower);
-    return { tier: 2, isExactFirstWord };
+    return { tier: 2, kind: 'startsWith', isExactFirstWord };
   }
 
-  // Also check if sense begins with parenthetical prefix like "(bir şeyi) çekmek"
-  if (sense.tokens.length > 1) {
-    for (let i = 1; i < sense.tokens.length; i++) {
+  // Token-start match: catches multi-word senses ("not defteri" -> "defter")
+  // and punctuation-prefixed senses ("-e özgü" -> "özgü") without demoting to substring.
+  if (sense.tokens.length > 0) {
+    for (let i = 0; i < sense.tokens.length; i++) {
       if (sense.tokens[i].startsWith(trQueryLower)) {
-        return { tier: 3, isExactFirstWord: false };
+        return { tier: 3, kind: 'tokenStart', isExactFirstWord: false };
       }
     }
+  }
+
+  if (trQueryLower.length >= 3 && sense.lower.includes(trQueryLower)) {
+    return { tier: 4, kind: 'substring', isExactFirstWord: false };
   }
 
   return null;
@@ -226,7 +234,7 @@ export function sortTrToEnMatches(matches: TrToEnMatch[]): TrToEnMatch[] {
 export function groupAndSortTrToEnMatches(matches: TrToEnMatch[]): TrToEnGroup[] {
   interface MutableGroup {
     groupKey: string;
-    tier: 1 | 2 | 3;
+    tier: 1 | 2 | 3 | 4;
     isExactFirstWord: boolean;
     byWordLower: Map<string, TrToEnMatch>;
   }
@@ -298,14 +306,19 @@ export function groupAndSortTrToEnMatches(matches: TrToEnMatch[]): TrToEnGroup[]
   }
 
   return groups.sort((a, b) => {
-    // 1) Exact Turkish match (===, tier 1) on top, then startsWith (tier 2), then tier 3
+    // 1) Exact (tier 1) -> startsWith (tier 2) -> tokenStart (tier 3) -> substring (tier 4)
     if (a.tier !== b.tier) return a.tier - b.tier;
 
-    // 2) Shorter Turkish heading first (e.g. tasa -> tasalı -> tasarı -> tasarım -> tasarlamak)
+    // 2) Within tokenStart (tier 3), keep Tier-1 core word senses (e.g. "not defteri") ahead of Tier-2 senses
+    if (a.tier === 3 && a.hasCoreWord !== b.hasCoreWord) {
+      return a.hasCoreWord ? -1 : 1;
+    }
+
+    // 3) Shorter Turkish heading first (e.g. tasa -> tasalı -> tasarı -> tasarım -> tasarlamak)
     const lenDiff = a.matchedSenseLower.length - b.matchedSenseLower.length;
     if (lenDiff !== 0) return lenDiff;
 
-    // 3) Turkish locale alphabetical order (tr-TR)
+    // 4) Turkish locale alphabetical order (tr-TR)
     return a.matchedSenseLower.localeCompare(b.matchedSenseLower, 'tr-TR');
   });
 }

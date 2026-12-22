@@ -1126,8 +1126,9 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
     }
 
     // STEP 1: Scan Tier 1 (Prep Cards)
-    const prepPrimary: TrToEnMatch[] = [];
-    const prepSecondary: TrToEnMatch[] = [];
+    const prepDirect: TrToEnMatch[] = [];
+    const prepTokenStart: TrToEnMatch[] = [];
+    const prepSubstring: TrToEnMatch[] = [];
     const seenPairs = new Set<string>();
 
     for (let i = 0; i < words.length; i++) {
@@ -1170,24 +1171,27 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
           totalSenses,
         };
 
-        if (matchEval.tier === 3) {
-          prepSecondary.push(matchObj);
+        if (matchEval.tier === 4) {
+          prepSubstring.push(matchObj);
+        } else if (matchEval.tier === 3) {
+          prepTokenStart.push(matchObj);
         } else {
-          prepPrimary.push(matchObj);
+          prepDirect.push(matchObj);
         }
       }
     }
 
     // STEP 2: Merge in-memory Tier 2 (sozluk.json) when CEFR filter is 'Tümü' and query length >= 2
-    const offlinePrimary: TrToEnMatch[] = [];
-    const offlineSecondary: TrToEnMatch[] = [];
+    const offlineDirect: TrToEnMatch[] = [];
+    const offlineTokenStart: TrToEnMatch[] = [];
+    const offlineSubstring: TrToEnMatch[] = [];
 
     if (cefrFilter === 'Tümü' && trimmed.length >= 2) {
       const offlineHits = searchGeneralDictionaryTrToEn(
         trimmed,
         300,
         tier1EnLowerSet,
-        prepPrimary.length
+        prepDirect.length + prepTokenStart.length
       );
       for (let i = 0; i < offlineHits.length; i++) {
         const hit = offlineHits[i];
@@ -1201,26 +1205,37 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
         if (seenPairs.has(pairKey)) continue;
         seenPairs.add(pairKey);
 
-        if (hit.tier === 3) {
-          offlineSecondary.push(hit);
+        if (hit.tier === 4) {
+          offlineSubstring.push(hit);
+        } else if (hit.tier === 3) {
+          offlineTokenStart.push(hit);
         } else {
-          offlinePrimary.push(hit);
+          offlineDirect.push(hit);
         }
       }
     }
 
-    const mergedPrimary = [...prepPrimary, ...offlinePrimary];
-    const mergedSecondary = [...prepSecondary, ...offlineSecondary];
+    // Always preserve direct (exact/startsWith) AND tokenStart (e.g. "not defteri" for "defter")
+    // together even when direct rows are filled; keep substring strictly as a fallback.
+    const mergedDirectAndTokenStart = [
+      ...prepDirect,
+      ...offlineDirect,
+      ...prepTokenStart,
+      ...offlineTokenStart,
+    ];
+    const mergedSubstring = [...prepSubstring, ...offlineSubstring];
     const mergedFinal =
-      mergedPrimary.length > 0
-        ? mergedPrimary.length < 5
-          ? [...mergedPrimary, ...mergedSecondary]
-          : mergedPrimary
-        : mergedSecondary;
+      mergedDirectAndTokenStart.length > 0 ? mergedDirectAndTokenStart : mergedSubstring;
 
     const groupedMerged = groupAndSortTrToEnMatches(mergedFinal);
-    const hasTier1Matches = prepPrimary.length > 0 || prepSecondary.length > 0;
-    const hasTier2Matches = offlinePrimary.length > 0 || offlineSecondary.length > 0;
+    const hasTier1Matches =
+      prepDirect.length > 0 ||
+      prepTokenStart.length > 0 ||
+      (mergedDirectAndTokenStart.length === 0 && prepSubstring.length > 0);
+    const hasTier2Matches =
+      offlineDirect.length > 0 ||
+      offlineTokenStart.length > 0 ||
+      (mergedDirectAndTokenStart.length === 0 && offlineSubstring.length > 0);
 
     return {
       trToEnMatches: groupedMerged,

@@ -235,6 +235,35 @@ export const SpeedMatchGame: React.FC<SpeedMatchGameProps> = ({
     }
     return lookup;
   }, [words]);
+
+  // Mistaken words from the current round that are NOT yet saved in Kelime Defterim
+  // (deduplicated by ID and normalized English word; always empty when playing from Defterim)
+  const unsavedWrongWords = React.useMemo(() => {
+    if (deckFilter === 'favorites' || roundMistakenWords.length === 0) {
+      return [];
+    }
+    const seenIds = new Set<string>();
+    const seenWords = new Set<string>();
+    const result: WordEntry[] = [];
+    for (let i = 0; i < roundMistakenWords.length; i++) {
+      const w = roundMistakenWords[i];
+      const normWord = w.word.trim().toLowerCase();
+      if (
+        savedWordLookup.has(w.id) ||
+        savedWordLookup.has(normWord) ||
+        addedInSummaryIds.has(w.id) ||
+        seenIds.has(w.id) ||
+        (normWord && seenWords.has(normWord))
+      ) {
+        continue;
+      }
+      seenIds.add(w.id);
+      if (normWord) seenWords.add(normWord);
+      result.push(w);
+    }
+    return result;
+  }, [deckFilter, roundMistakenWords, savedWordLookup, addedInSummaryIds]);
+
   const minFavoritesRequired = getMinFavoritesRequired(gameMode);
   const isFavoritesInsufficient = deckFilter === 'favorites' && savedWords.length < minFavoritesRequired;
 
@@ -797,15 +826,13 @@ export const SpeedMatchGame: React.FC<SpeedMatchGameProps> = ({
     triggerNotebookToast('Defterime eklendi');
   };
 
-  // End-screen primary action when mistakes >= 1: save mistaken words to Defterim & start new 6-word set
+  // End-screen primary action when unsaved mistaken words exist: add ONLY unsaved mistaken words to Defterim & start new set
   const handleAddMistakesAndNextSet = () => {
-    const mistakenIds = roundMistakenWords
-      .filter((w) => !savedWordLookup.has(w.id) && !savedWordLookup.has(w.word.trim().toLowerCase()))
-      .map((w) => w.id);
+    const mistakenIds = unsavedWrongWords.map((w) => w.id);
     if (onAddWordsToFavorites && mistakenIds.length > 0) {
       onAddWordsToFavorites(mistakenIds);
+      triggerNotebookToast('Defterime eklendi');
     }
-    triggerNotebookToast('Defterime eklendi');
     const currentSetIds = new Set(enTiles.map((t) => t.pairId));
     handleStartGame(deckFilter, gameMode, currentSetIds);
   };
@@ -1964,9 +1991,9 @@ export const SpeedMatchGame: React.FC<SpeedMatchGameProps> = ({
                 Nasıl ilerlemek istersin?
               </p>
 
-              {mistakesCount > 0 ? (
+              {deckFilter !== 'favorites' && unsavedWrongWords.length > 0 ? (
                 <div className="flex flex-col gap-2.5">
-                  {/* Primary Action: Add Mistaken Words to Defterim & Start New Set */}
+                  {/* Primary Action: Add ONLY Unsaved Mistaken Words to Defterim & Start New Set */}
                   <button
                     type="button"
                     onClick={handleAddMistakesAndNextSet}
@@ -1974,7 +2001,7 @@ export const SpeedMatchGame: React.FC<SpeedMatchGameProps> = ({
                     className="legacy-btn-green w-full min-h-[48px] py-3 px-4 bg-[#16a34a] hover:bg-[#15803d] active:scale-[0.99] text-[#ffffff] font-bold text-xs sm:text-sm rounded-2xl shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer"
                   >
                     <Heart width={16} height={16} fill="#ffffff" stroke="#ffffff" className="w-4 h-4 shrink-0" />
-                    <span>Hatalı Kelimeleri Deftere Ekle ve Yeni Sete Geç</span>
+                    <span>Hatalı Kelimeleri Deftere Ekle ({unsavedWrongWords.length}) ve Yeni Sete Geç</span>
                   </button>
 
                   {/* Secondary Action: Continue with Different Words without Adding */}
