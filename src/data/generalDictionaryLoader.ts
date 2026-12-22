@@ -1,5 +1,6 @@
 import { WordEntry, CefrLevel, PartOfSpeech, CompactGeneralWord } from '../types';
 import { INITIAL_WORDS, PREP_WORDS_LOWER_SET } from './initialWords';
+import { ERROR_REPORT_ENDPOINT } from '../components/ErrorReportModal';
 import {
   normalizeForSearch,
   splitNormalizedTokens,
@@ -22,6 +23,8 @@ const LEGACY_REMOTE_DICT_CACHE_NAMES = ['preplingo-remote-dict-v1', 'sozluk_clea
 
 const LOCAL_FALLBACK_SOZLUK_URL = '/sozluk.json';
 const LOCAL_SOZLUK_YAMA_URL = '/sozluk-yama.json';
+const WORD_PATCHES_STORAGE_KEY = 'preplingo_word_patches_v1';
+const SHEETS_PATCH_TIMEOUT_MS = 8000;
 const IDB_NAME = 'preplingo_offline_dict_db';
 const IDB_STORE = 'dictionaries';
 const IDB_KEY = 'sozluk_clean_v3';
@@ -31,12 +34,20 @@ interface DictionaryPatchUpdateItem {
   w: string;
   t: string;
   p?: string;
+  fromSheets?: boolean;
 }
 
 interface DictionaryPatchData {
   hide: string[];
   update: DictionaryPatchUpdateItem[];
   add: CompactGeneralWord[];
+}
+
+interface SheetPatchRow {
+  word: string;
+  meaning: string;
+  type: string;
+  hide: boolean;
 }
 
 let cachedDictionaryPatchPromise: Promise<DictionaryPatchData> | null = null;
@@ -48,43 +59,200 @@ function normalizePatchWordKey(word: string): string {
   return (word || '').trim().toLocaleLowerCase('en-US');
 }
 
+function sanitizeSheetPatchRows(rawList: unknown): SheetPatchRow[] {
+  if (!Array.isArray(rawList)) return [];
+  const result: SheetPatchRow[] = [];
+  for (let i = 0; i < rawList.length; i++) {
+    const item = rawList[i] as Record<string, unknown> | null;
+    if (!item || typeof item !== 'object' || typeof item.word !== 'string') continue;
+    const word = item.word.trim();
+    if (!word) continue;
+    const meaning = typeof item.meaning === 'string' ? item.meaning.trim() : '';
+    const type = typeof item.type === 'string' ? item.type.trim() : '';
+    const hide = item.hide === true;
+    result.push({ word, meaning, type, hide });
+  }
+  return result;
+}
+
+function readCachedSheetsPatches(): SheetPatchRow[] {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return [];
+    const raw = window.localStorage.getItem(WORD_PATCHES_STORAGE_KEY);
+    if (!raw) return [];
+    return sanitizeSheetPatchRows(JSON.parse(raw));
+  } catch {
+    return [];
+  }
+}
+
+function writeCachedSheetsPatches(patches: SheetPatchRow[]): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(WORD_PATCHES_STORAGE_KEY, JSON.stringify(patches));
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
+
+async function fetchLocalDictionaryPatch(): Promise<DictionaryPatchData> {
+  try {
+    const response = await fetch(LOCAL_SOZLUK_YAMA_URL, { cache: 'no-cache' });
+    if (!response.ok) {
+      return { hide: [], update: [], add: [] };
+    }
+    const parsed = await response.json();
+    if (!parsed || typeof parsed !== 'object') {
+      return { hide: [], update: [], add: [] };
+    }
+    const hide = Array.isArray(parsed.hide)
+      ? parsed.hide.filter((x: unknown): x is string => typeof x === 'string' && x.trim().length > 0)
+      : [];
+    const update = Array.isArray(parsed.update)
+      ? parsed.update.filter(
+          (x: unknown): x is DictionaryPatchUpdateItem =>
+            Boolean(x) &&
+            typeof x === 'object' &&
+            typeof (x as DictionaryPatchUpdateItem).w === 'string' &&
+            typeof (x as DictionaryPatchUpdateItem).t === 'string'
+        )
+      : [];
+    const add = Array.isArray(parsed.add)
+      ? parsed.add.filter(
+          (x: unknown): x is CompactGeneralWord =>
+            Boolean(x) &&
+            typeof x === 'object' &&
+            typeof (x as CompactGeneralWord).w === 'string' &&
+            typeof (x as CompactGeneralWord).t === 'string'
+        )
+      : [];
+    return { hide, update, add };
+  } catch {
+    return { hide: [], update: [], add: [] };
+  }
+}
+
+async function fetchRemoteSheetsPatches(): Promise<SheetPatchRow[]> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return readCachedSheetsPatches();
+  }
+
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timeoutId = setTimeout(() => {
+    controller?.abort();
+  }, SHEETS_PATCH_TIMEOUT_MS);
+
+  try {
+    // Simple GET without custom headers so Google Apps Script needs no CORS preflight
+    const response = await fetch(ERROR_REPORT_ENDPOINT, {
+      cache: 'no-store',
+      signal: controller?.signal,
+    });
+    if (!response.ok) {
+      return readCachedSheetsPatches();
+    }
+    const parsed = await response.json();
+    if (!parsed || parsed.ok !== true || !Array.isArray(parsed.patches)) {
+      return readCachedSheetsPatches();
+    }
+    const sanitized = sanitizeSheetPatchRows(parsed.patches);
+    writeCachedSheetsPatches(sanitized);
+    return sanitized;
+  } catch {
+    return readCachedSheetsPatches();
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+function mergeDictionaryPatches(
+  localPatch: DictionaryPatchData,
+  sheetsPatches: SheetPatchRow[]
+): DictionaryPatchData {
+  const hideMap = new Map<string, string>();
+  for (let i = 0; i < localPatch.hide.length; i++) {
+    const raw = localPatch.hide[i].trim();
+    const key = normalizePatchWordKey(raw);
+    if (key) hideMap.set(key, raw);
+  }
+
+  const updateMap = new Map<string, DictionaryPatchUpdateItem>();
+  for (let i = 0; i < localPatch.update.length; i++) {
+    const upd = localPatch.update[i];
+    const key = normalizePatchWordKey(upd.w);
+    if (key && upd.t.trim()) {
+      updateMap.set(key, {
+        w: upd.w.trim(),
+        t: upd.t.trim(),
+        ...(upd.p ? { p: upd.p.trim() } : {}),
+      });
+    }
+  }
+
+  const addMap = new Map<string, CompactGeneralWord>();
+  for (let i = 0; i < localPatch.add.length; i++) {
+    const item = localPatch.add[i];
+    const key = normalizePatchWordKey(item.w);
+    if (key && item.t.trim()) {
+      addMap.set(key, {
+        w: item.w.trim(),
+        p: (item.p || '').trim(),
+        t: item.t.trim(),
+      });
+    }
+  }
+
+  // Sheets overrides matching keys over local /sozluk-yama.json while keeping non-overlapping local entries
+  for (let i = 0; i < sheetsPatches.length; i++) {
+    const row = sheetsPatches[i];
+    const key = normalizePatchWordKey(row.word);
+    if (!key) continue;
+
+    if (row.hide === true) {
+      hideMap.set(key, row.word);
+      updateMap.delete(key);
+      addMap.delete(key);
+      continue;
+    }
+
+    if (row.meaning) {
+      hideMap.delete(key);
+      const existingUpdate = updateMap.get(key);
+      const existingAdd = addMap.get(key);
+      const resolvedP = row.type || existingUpdate?.p || existingAdd?.p || undefined;
+
+      if (existingAdd) {
+        addMap.set(key, {
+          w: row.word,
+          p: resolvedP || existingAdd.p || '',
+          t: row.meaning,
+        });
+      }
+
+      updateMap.set(key, {
+        w: row.word,
+        t: row.meaning,
+        ...(resolvedP ? { p: resolvedP } : {}),
+        fromSheets: true,
+      });
+    }
+  }
+
+  return {
+    hide: Array.from(hideMap.values()),
+    update: Array.from(updateMap.values()),
+    add: Array.from(addMap.values()),
+  };
+}
+
 function fetchDictionaryPatch(): Promise<DictionaryPatchData> {
   if (cachedDictionaryPatchPromise) return cachedDictionaryPatchPromise;
   cachedDictionaryPatchPromise = (async () => {
-    try {
-      const response = await fetch(LOCAL_SOZLUK_YAMA_URL, { cache: 'no-cache' });
-      if (!response.ok) {
-        return { hide: [], update: [], add: [] };
-      }
-      const parsed = await response.json();
-      if (!parsed || typeof parsed !== 'object') {
-        return { hide: [], update: [], add: [] };
-      }
-      const hide = Array.isArray(parsed.hide)
-        ? parsed.hide.filter((x: unknown): x is string => typeof x === 'string' && x.trim().length > 0)
-        : [];
-      const update = Array.isArray(parsed.update)
-        ? parsed.update.filter(
-            (x: unknown): x is DictionaryPatchUpdateItem =>
-              Boolean(x) &&
-              typeof x === 'object' &&
-              typeof (x as DictionaryPatchUpdateItem).w === 'string' &&
-              typeof (x as DictionaryPatchUpdateItem).t === 'string'
-          )
-        : [];
-      const add = Array.isArray(parsed.add)
-        ? parsed.add.filter(
-            (x: unknown): x is CompactGeneralWord =>
-              Boolean(x) &&
-              typeof x === 'object' &&
-              typeof (x as CompactGeneralWord).w === 'string' &&
-              typeof (x as CompactGeneralWord).t === 'string'
-          )
-        : [];
-      return { hide, update, add };
-    } catch {
-      return { hide: [], update: [], add: [] };
-    }
+    const [localPatch, sheetsPatches] = await Promise.all([
+      fetchLocalDictionaryPatch(),
+      fetchRemoteSheetsPatches(),
+    ]);
+    return mergeDictionaryPatches(localPatch, sheetsPatches);
   })();
   return cachedDictionaryPatchPromise;
 }
@@ -1012,8 +1180,34 @@ class ExternalOfflineDictionary {
       }
     }
 
-    const patchAddCount = patch.add.length;
+    // Identify keys already present in base datasets so unseen Sheets rows can be injected as new entries
+    const existingBaseKeys = new Set<string>();
+    for (let i = 0; i < patch.add.length; i++) {
+      const k = normalizePatchWordKey(patch.add[i].w);
+      if (k) existingBaseKeys.add(k);
+    }
+    for (let i = 0; i < ExternalOfflineDictionary.SUPPLEMENTAL_GENERAL_WORDS.length; i++) {
+      const k = normalizePatchWordKey(ExternalOfflineDictionary.SUPPLEMENTAL_GENERAL_WORDS[i].w);
+      if (k) existingBaseKeys.add(k);
+    }
+    for (let i = 0; i < cleanedData.length; i++) {
+      const wStr = cleanedData[i]?.w;
+      if (typeof wStr === 'string') {
+        const k = normalizePatchWordKey(wStr);
+        if (k) existingBaseKeys.add(k);
+      }
+    }
+
+    const syntheticSheetAdds: CompactGeneralWord[] = [];
+    for (const [key, upd] of updatePatchMap.entries()) {
+      if (upd.fromSheets && !existingBaseKeys.has(key) && !hiddenPatchKeys.has(key)) {
+        syntheticSheetAdds.push({ w: upd.w.trim(), p: upd.p || '', t: upd.t.trim() });
+      }
+    }
+
+    const patchAddCount = syntheticSheetAdds.length + patch.add.length;
     const combinedData: CompactGeneralWord[] = [
+      ...syntheticSheetAdds,
       ...patch.add,
       ...ExternalOfflineDictionary.SUPPLEMENTAL_GENERAL_WORDS,
       ...cleanedData,

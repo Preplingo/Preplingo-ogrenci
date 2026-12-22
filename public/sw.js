@@ -1,4 +1,4 @@
-const CACHE_NAME = 'preplingo-v20';
+const CACHE_NAME = 'preplingo-v21';
 const PERSISTENT_CACHES = new Set([CACHE_NAME, 'sozluk_clean_v2']);
 
 const CORE_SHELL_ASSETS = [
