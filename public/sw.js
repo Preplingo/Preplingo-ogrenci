@@ -1,4 +1,4 @@
-const CACHE_NAME = 'preplingo-v18';
+const CACHE_NAME = 'preplingo-v19';
 const PERSISTENT_CACHES = new Set([CACHE_NAME, 'sozluk_clean_v2']);
 
 const CORE_SHELL_ASSETS = [
@@ -227,7 +227,7 @@ self.addEventListener('fetch', (event) => {
       (async () => {
         const cache = await caches.open(CACHE_NAME);
         try {
-          const networkResponse = await fetch(request);
+          const networkResponse = await fetch(new Request('/index.html', { cache: 'no-store' }));
           if (networkResponse && networkResponse.ok) {
             await cache.put(request, networkResponse.clone());
             await cache.put(new URL('/', self.location.origin).href, networkResponse.clone());
