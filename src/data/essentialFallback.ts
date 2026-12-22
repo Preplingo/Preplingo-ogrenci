@@ -293,7 +293,7 @@ const RAW_ESSENTIAL_ITEMS: RawEssentialItem[] = [
   },
   {
     word: 'checkout',
-    meaning: 'kasa, ödeme noktası; otel çıkışı',
+    meaning: "Otel vs'den çıkış yapma, ödeme noktası",
     partOfSpeech: 'noun',
     cefrLevel: 'A2',
     exampleEn: 'Self-service checkouts help save time during busy hours.',
