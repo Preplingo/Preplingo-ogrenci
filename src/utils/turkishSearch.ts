@@ -17,6 +17,8 @@ export interface TrToEnMatch {
   matchedSenseLower: string;
   tier: 1 | 2 | 3 | 4;
   isExactFirstWord: boolean;
+  /** True when the entry originates from /sozluk-yama.json (patch.add or patch.update) */
+  isPatched?: boolean;
   /** Position of this sense in entry.trMeaning (0 = primary/first meaning, 1+ = secondary meaning) */
   senseIndex?: number;
   /** Total number of distinct Turkish senses on entry.trMeaning */
@@ -177,6 +179,10 @@ function getCefrPriorityRank(entry: WordEntry): number {
  *  7) English alphabetical tie-breaker
  */
 export function compareTrToEnEntryPriority(a: TrToEnMatch, b: TrToEnMatch): number {
+  const patchA = a.isPatched ? 0 : 1;
+  const patchB = b.isPatched ? 0 : 1;
+  if (patchA !== patchB) return patchA - patchB;
+
   const coreA = !a.entry.isGeneralDict && !a.entry.isOnlineDict ? 0 : a.entry.isGeneralDict ? 1 : 2;
   const coreB = !b.entry.isGeneralDict && !b.entry.isOnlineDict ? 0 : b.entry.isGeneralDict ? 1 : 2;
   if (coreA !== coreB) return coreA - coreB;
@@ -281,11 +287,13 @@ export function groupAndSortTrToEnMatches(matches: TrToEnMatch[]): TrToEnGroup[]
     const bestCefrRank = getCefrPriorityRank(topMatch.entry);
     const bestSenseIndex = Math.min(...sortedMatches.map((m) => m.senseIndex ?? 0));
 
-    // Keep up to 16 strictly deduplicated English equivalents, with Tier-1 (core/academic) entries first
+    // Keep up to 16 strictly deduplicated English equivalents, with patched & Tier-1 entries first,
+    // and never truncate isPatched entries at the 16-entry cap.
     const seenEnInRow = new Set<string>();
     const finalEntries: WordEntry[] = [];
-    for (let i = 0; i < sortedMatches.length && finalEntries.length < 16; i++) {
+    for (let i = 0; i < sortedMatches.length; i++) {
       const m = sortedMatches[i];
+      if (finalEntries.length >= 16 && !m.isPatched) continue;
       const enKey = toEnglishLookupLower((m.entry.word || '').trim());
       if (!enKey || seenEnInRow.has(enKey)) continue;
       seenEnInRow.add(enKey);

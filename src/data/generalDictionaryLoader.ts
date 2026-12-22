@@ -110,6 +110,7 @@ export interface IndexedOfflineWord {
   tLower: string; // Turkish-locale lowercase meaning
   tNorm: string; // ASCII-normalized Turkish meaning
   trSenses: TurkishSenseItem[]; // Comma/semicolon-split Turkish senses (tr-TR lowercase)
+  isPatched?: boolean; // True when added or updated via /sozluk-yama.json
 }
 
 const NON_ASCII_REGEX = /[^\x00-\x7F]/;
@@ -1011,6 +1012,7 @@ class ExternalOfflineDictionary {
       }
     }
 
+    const patchAddCount = patch.add.length;
     const combinedData: CompactGeneralWord[] = [
       ...patch.add,
       ...ExternalOfflineDictionary.SUPPLEMENTAL_GENERAL_WORDS,
@@ -1039,6 +1041,7 @@ class ExternalOfflineDictionary {
       if (hiddenPatchKeys.has(patchKey)) continue;
 
       const patchOverride = updatePatchMap.get(patchKey);
+      const isPatched = i < patchAddCount || Boolean(patchOverride);
       const t = (patchOverride ? patchOverride.t : item.t).trim();
       const rawP = patchOverride && patchOverride.p ? patchOverride.p : item.p;
       if (!t) continue;
@@ -1066,6 +1069,7 @@ class ExternalOfflineDictionary {
         tLower,
         tNorm,
         trSenses,
+        isPatched,
       };
 
       nextMap.set(wLower, indexed);
@@ -1733,6 +1737,7 @@ class ExternalOfflineDictionary {
           matchedSenseLower: sense.lower,
           tier: matchEval.tier,
           isExactFirstWord: matchEval.isExactFirstWord,
+          isPatched: Boolean(indexed.isPatched),
           senseIndex: s,
           totalSenses,
         });
@@ -1768,6 +1773,7 @@ class ExternalOfflineDictionary {
           matchedSenseLower: sense.lower,
           tier: 3,
           isExactFirstWord: false,
+          isPatched: Boolean(indexed.isPatched),
           senseIndex: s,
           totalSenses,
         });
@@ -1808,6 +1814,7 @@ class ExternalOfflineDictionary {
             matchedSenseLower: sense.lower,
             tier: 4,
             isExactFirstWord: false,
+            isPatched: Boolean(indexed.isPatched),
             senseIndex: s,
             totalSenses,
           });
@@ -1833,10 +1840,12 @@ class ExternalOfflineDictionary {
     const perSenseCount = new Map<string, number>();
 
     const appendWithPerSenseCap = (list: TrToEnMatch[], targetLimit: number) => {
-      for (let i = 0; i < list.length && limited.length < targetLimit; i++) {
+      for (let i = 0; i < list.length; i++) {
         const m = list[i];
+        const isPatched = Boolean(m.isPatched);
+        if (!isPatched && limited.length >= targetLimit) continue;
         const current = perSenseCount.get(m.matchedSenseLower) || 0;
-        if (current >= 16) continue;
+        if (!isPatched && current >= 16) continue;
         perSenseCount.set(m.matchedSenseLower, current + 1);
         limited.push(m);
       }
